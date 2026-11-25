@@ -103,4 +103,9 @@ check_tcp = [
     { addr = "127.0.0.1:5037", hint = "start the host adb server: ADB_REJECT_KILL_SERVER=1 adb start-server" }
 ]
 
+[toolchains.docker]
+default = true
+requires = ["${bin:docker}"]
+sockets = ["${DOCKER_HOST:-unix:///var/run/docker.sock}"]
+
 

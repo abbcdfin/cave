@@ -1128,6 +1128,14 @@ mod tests {
         assert!(config.profiles.contains_key("aider"));
         assert!(config.profiles.contains_key("sh"));
         assert!(config.profiles.contains_key("bash"));
+        assert!(config.toolchains.contains_key("flutter"));
+        let docker = &config.toolchains["docker"];
+        assert!(docker.default);
+        assert_eq!(docker.requires, vec!["${bin:docker}"]);
+        assert_eq!(
+            docker.sockets,
+            vec!["${DOCKER_HOST:-unix:///var/run/docker.sock}"]
+        );
     }
 
     #[test]
@@ -2120,6 +2128,7 @@ mod tests {
     #[test]
     fn test_select_toolchains_order_dedup_without_and_conflicts() {
         let mut config = load_config();
+        config.toolchains.retain(|_, tc| !tc.default);
         config.toolchains.insert(
             "beta".into(),
             ToolchainConfig {
