@@ -41,6 +41,8 @@ pub struct TcpCheckConfig {
 #[derive(Debug, Deserialize, Clone, Default, PartialEq, Eq)]
 pub struct ToolchainConfig {
     #[serde(default)]
+    pub default: bool,
+    #[serde(default)]
     pub requires: Vec<String>,
     #[serde(default)]
     pub rw_cache: Vec<String>,
@@ -52,6 +54,8 @@ pub struct ToolchainConfig {
 
 #[derive(Debug, Deserialize, Clone, Default, PartialEq, Eq)]
 pub struct UserToolchainConfig {
+    #[serde(default)]
+    pub default: Option<bool>,
     #[serde(default)]
     pub requires: Vec<String>,
     #[serde(default)]
@@ -242,6 +246,9 @@ pub fn merge_user_config(config: &mut ConfigData, user_config: UserConfigData) {
 
     for (name, user_tc) in user_config.toolchains {
         let entry = config.toolchains.entry(name).or_default();
+        if let Some(d) = user_tc.default {
+            entry.default = d;
+        }
         for req in user_tc.requires {
             if !entry.requires.contains(&req) {
                 entry.requires.push(req);
@@ -1334,10 +1341,15 @@ mod tests {
             rw_cache = [".mytool/cache"]
             runtime = [".mytool/config"]
             check_tcp = [{ addr = "127.0.0.1:9999", hint = "run server" }]
+
+            [toolchains.defaulttool]
+            default = true
+            requires = ["bin/defaulttool"]
         "#;
         let cfg: ConfigData = toml::from_str(toml_str).expect("toolchains parse cleanly");
         assert!(cfg.toolchains.contains_key("mytool"));
         let tc = &cfg.toolchains["mytool"];
+        assert!(!tc.default);
         assert_eq!(tc.requires, vec!["bin/mytool"]);
         assert_eq!(tc.rw_cache, vec![".mytool/cache"]);
         assert_eq!(tc.runtime, vec![".mytool/config"]);
@@ -1348,6 +1360,10 @@ mod tests {
                 hint: "run server".into(),
             }]
         );
+
+        let dtc = &cfg.toolchains["defaulttool"];
+        assert!(dtc.default);
+        assert_eq!(dtc.requires, vec!["bin/defaulttool"]);
     }
 
     #[test]
@@ -1366,10 +1382,25 @@ mod tests {
         config.toolchains.insert(
             "test_tc".into(),
             ToolchainConfig {
+                default: false,
                 requires: vec!["req1".into()],
                 rw_cache: vec!["cache1".into(), "moved_to_ro".into()],
                 runtime: vec!["ro1".into(), "moved_to_rw".into()],
                 check_tcp: vec![],
+            },
+        );
+        config.toolchains.insert(
+            "keep_default".into(),
+            ToolchainConfig {
+                default: true,
+                ..Default::default()
+            },
+        );
+        config.toolchains.insert(
+            "disable_default".into(),
+            ToolchainConfig {
+                default: true,
+                ..Default::default()
             },
         );
 
@@ -1377,6 +1408,7 @@ mod tests {
         user_config.toolchains.insert(
             "test_tc".into(),
             UserToolchainConfig {
+                default: Some(true),
                 requires: vec!["req2".into()],
                 rw_cache: vec!["moved_to_rw".into(), "new_cache".into()],
                 runtime: vec!["moved_to_ro".into(), "new_ro".into()],
@@ -1386,10 +1418,26 @@ mod tests {
                 }],
             },
         );
+        user_config.toolchains.insert(
+            "keep_default".into(),
+            UserToolchainConfig {
+                default: None,
+                runtime: vec!["extra".into()],
+                ..Default::default()
+            },
+        );
+        user_config.toolchains.insert(
+            "disable_default".into(),
+            UserToolchainConfig {
+                default: Some(false),
+                ..Default::default()
+            },
+        );
 
         merge_user_config(&mut config, user_config);
 
         let merged = &config.toolchains["test_tc"];
+        assert!(merged.default);
         assert_eq!(merged.requires, vec!["req1", "req2"]);
         // moved_to_rw moved from runtime into rw_cache
         assert!(!merged.runtime.contains(&"moved_to_rw".to_string()));
@@ -1403,6 +1451,12 @@ mod tests {
 
         assert_eq!(merged.check_tcp.len(), 1);
         assert_eq!(merged.check_tcp[0].addr, "127.0.0.1:5037");
+
+        // Unspecified user default preserves built-in default = true
+        assert!(config.toolchains["keep_default"].default);
+        assert_eq!(config.toolchains["keep_default"].runtime, vec!["extra"]);
+        // Explicit user default = false overrides built-in default = true
+        assert!(!config.toolchains["disable_default"].default);
     }
 
     #[test]
@@ -1430,6 +1484,7 @@ mod tests {
         config.toolchains.insert(
             "mytool".into(),
             ToolchainConfig {
+                default: false,
                 requires: vec![],
                 rw_cache: vec![".mytool/cache".into(), ".mytool/missing_cache".into()],
                 runtime: vec![".mytool/sdk".into()],
