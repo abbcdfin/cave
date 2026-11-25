@@ -990,6 +990,7 @@ mod tests {
             agent_args: vec![],
             no_ssh: false,
             with_toolchains: vec![],
+            without_toolchains: vec![],
             profiles: vec![],
         };
 
@@ -1024,6 +1025,7 @@ mod tests {
             agent_args: vec![],
             no_ssh: false,
             with_toolchains: vec![],
+            without_toolchains: vec![],
             profiles: vec![],
         };
 
@@ -1154,6 +1156,7 @@ mod tests {
             agent_args: vec![],
             no_ssh: false,
             with_toolchains: vec![],
+            without_toolchains: vec![],
             profiles: vec![],
         };
 
@@ -1207,6 +1210,7 @@ mod tests {
             agent_args: vec![],
             no_ssh: false,
             with_toolchains: vec![],
+            without_toolchains: vec![],
             profiles: vec![],
         };
 
@@ -1256,6 +1260,7 @@ mod tests {
             agent_args: vec![],
             no_ssh: false,
             with_toolchains: vec![],
+            without_toolchains: vec![],
             profiles: vec![],
         };
 
@@ -1283,6 +1288,7 @@ mod tests {
             agent_args: vec![],
             no_ssh: true,
             with_toolchains: vec![],
+            without_toolchains: vec![],
             profiles: vec![],
         };
 
@@ -1312,6 +1318,7 @@ mod tests {
             agent_args: vec![],
             no_ssh: false,
             with_toolchains: vec![],
+            without_toolchains: vec![],
             profiles: vec![],
         };
 
@@ -1477,6 +1484,7 @@ mod tests {
             agent_args: vec![],
             no_ssh: false,
             with_toolchains: vec!["mytool".into()],
+            without_toolchains: vec![],
             profiles: vec![],
         };
 
@@ -1831,6 +1839,7 @@ mod tests {
             agent_args: vec![],
             no_ssh: false,
             with_toolchains: vec![],
+            without_toolchains: vec![],
             profiles: vec!["codex".into(), "claude".into()],
         };
         let selected = select_profiles(&opts.agent_cmd, &opts.profiles, &config).unwrap();

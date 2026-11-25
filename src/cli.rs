@@ -16,6 +16,7 @@ pub enum CliCommand {
     Version,
     Doctor {
         with_toolchains: Vec<String>,
+        without_toolchains: Vec<String>,
         profiles: Vec<String>,
     },
 }
@@ -27,6 +28,7 @@ pub struct RunOptions {
     pub agent_args: Vec<OsString>,
     pub no_ssh: bool,
     pub with_toolchains: Vec<String>,
+    pub without_toolchains: Vec<String>,
     pub profiles: Vec<String>,
 }
 
@@ -50,7 +52,7 @@ impl fmt::Display for CliError {
             }
             CliError::UnknownOption(opt) => write!(f, "Error: unknown option '{opt}'"),
             CliError::MissingOptionValue(opt) => {
-                if opt == "--with" || opt == "--profile" {
+                if opt == "--with" || opt == "--without" || opt == "--profile" {
                     write!(f, "Error: option '{opt}' requires a name argument")
                 } else {
                     write!(f, "Error: option '{opt}' requires a path argument")
@@ -90,6 +92,7 @@ where
     let mut iter = args.into_iter().map(Into::into);
     let mut extra_dirs = Vec::new();
     let mut with_toolchains = Vec::new();
+    let mut without_toolchains = Vec::new();
     let mut profiles = Vec::new();
     let mut no_ssh = false;
     let mut is_doctor = false;
@@ -106,6 +109,12 @@ where
                     .next()
                     .ok_or_else(|| CliError::MissingOptionValue("--with".into()))?;
                 with_toolchains.extend(parse_name_list("--with", val)?);
+            }
+            Some("--without") => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| CliError::MissingOptionValue("--without".into()))?;
+                without_toolchains.extend(parse_name_list("--without", val)?);
             }
             Some("--profile") => {
                 let val = iter
@@ -135,6 +144,7 @@ where
                 if is_doctor {
                     return Ok(CliCommand::Doctor {
                         with_toolchains,
+                        without_toolchains,
                         profiles,
                     });
                 }
@@ -148,6 +158,7 @@ where
                     agent_args,
                     no_ssh,
                     with_toolchains,
+                    without_toolchains,
                     profiles,
                 }));
             }
@@ -158,6 +169,7 @@ where
                 if is_doctor {
                     return Ok(CliCommand::Doctor {
                         with_toolchains,
+                        without_toolchains,
                         profiles,
                     });
                 }
@@ -169,6 +181,7 @@ where
                     agent_args,
                     no_ssh,
                     with_toolchains,
+                    without_toolchains,
                     profiles,
                 }));
             }
@@ -178,6 +191,7 @@ where
     if is_doctor {
         Ok(CliCommand::Doctor {
             with_toolchains,
+            without_toolchains,
             profiles,
         })
     } else {
@@ -220,6 +234,7 @@ Options:
     --ro-dir PATH    Mount PATH read-only at its host path (repeatable)
     --profile NAME   Add agent profile NAME (repeatable, comma-separated)
     --with NAME      Enable toolchain NAME (repeatable, comma-separated)
+    --without NAME   Disable default toolchain NAME (repeatable, comma-separated)
     --no-ssh         Disable forwarding the host SSH agent socket
     --doctor         Check system prerequisites and sandbox capabilities
     -h, --help       Print help information
@@ -393,6 +408,7 @@ pub fn run_doctor(with_toolchains: &[String], profiles: &[String]) -> bool {
                 ],
                 no_ssh: false,
                 with_toolchains: vec![],
+                without_toolchains: vec![],
                 profiles: vec![],
             };
             let plan = crate::policy::build_mount_plan(&test_opts, home, &cwd, uid, config, None, &[], &[]);
@@ -414,6 +430,7 @@ pub fn run_doctor(with_toolchains: &[String], profiles: &[String]) -> bool {
                         ],
                         no_ssh: false,
                         with_toolchains: vec![],
+                        without_toolchains: vec![],
                         profiles: vec![],
                     };
                     let ext_plan = crate::policy::build_mount_plan(&ext_opts, home, &cwd, uid, config, None, &[], &[]);
@@ -449,6 +466,7 @@ pub fn run_doctor(with_toolchains: &[String], profiles: &[String]) -> bool {
                     ],
                     no_ssh: false,
                     with_toolchains: vec![],
+                    without_toolchains: vec![],
                     profiles: vec![],
                 };
                 let ssh_cfg_plan = crate::policy::build_mount_plan(&ssh_cfg_opts, home, &cwd, uid, config, None, &[], &[]);
@@ -491,6 +509,7 @@ pub fn run_doctor(with_toolchains: &[String], profiles: &[String]) -> bool {
                             agent_args: vec![std::ffi::OsString::from("-l")],
                             no_ssh: false,
                             with_toolchains: vec![],
+                            without_toolchains: vec![],
                             profiles: vec![],
                         };
                         let ssh_plan = crate::policy::build_mount_plan(
@@ -741,6 +760,7 @@ mod tests {
             parse_args(["--doctor"]).unwrap(),
             CliCommand::Doctor {
                 with_toolchains: vec![],
+                without_toolchains: vec![],
                 profiles: vec![],
             }
         );
@@ -773,6 +793,7 @@ mod tests {
             cmd,
             CliCommand::Doctor {
                 with_toolchains: vec!["flutter".into()],
+                without_toolchains: vec![],
                 profiles: vec![],
             }
         );
@@ -783,6 +804,7 @@ mod tests {
             cmd,
             CliCommand::Doctor {
                 with_toolchains: vec!["flutter".into()],
+                without_toolchains: vec![],
                 profiles: vec![],
             }
         );
@@ -832,6 +854,7 @@ mod tests {
             parse_args(["--doctor", "--profile", "claude,codex"]).unwrap(),
             CliCommand::Doctor {
                 with_toolchains: vec![],
+                without_toolchains: vec![],
                 profiles: vec!["claude".into(), "codex".into()],
             }
         );
@@ -852,6 +875,58 @@ mod tests {
         match parse_args(["--profile", "claude, codex", "tmux"]).unwrap() {
             CliCommand::Run(opts) => {
                 assert_eq!(opts.profiles, vec!["claude", " codex"]);
+            }
+            _ => panic!("Expected CliCommand::Run"),
+        }
+    }
+
+    #[test]
+    fn test_parse_args_without_toolchains() {
+        let cmd_single = parse_args(["--without", "docker", "claude"]).unwrap();
+        match cmd_single {
+            CliCommand::Run(opts) => {
+                assert_eq!(opts.agent_cmd, OsString::from("claude"));
+                assert_eq!(opts.without_toolchains, vec!["docker"]);
+            }
+            _ => panic!("Expected CliCommand::Run"),
+        }
+
+        let cmd_comma = parse_args(["--without", "docker,flutter", "claude"]).unwrap();
+        let cmd_repeat =
+            parse_args(["--without", "docker", "--without", "flutter", "claude"]).unwrap();
+        assert_eq!(cmd_comma, cmd_repeat);
+        match cmd_comma {
+            CliCommand::Run(opts) => {
+                assert_eq!(opts.without_toolchains, vec!["docker", "flutter"]);
+            }
+            _ => panic!("Expected CliCommand::Run"),
+        }
+
+        assert_eq!(
+            parse_args(["--doctor", "--without", "docker"]).unwrap(),
+            CliCommand::Doctor {
+                with_toolchains: vec![],
+                without_toolchains: vec!["docker".into()],
+                profiles: vec![],
+            }
+        );
+
+        assert_eq!(
+            parse_args(["--without"]).unwrap_err(),
+            CliError::MissingOptionValue("--without".into())
+        );
+
+        for empty_case in ["", "docker,,flutter", ",docker", "docker,"] {
+            assert_eq!(
+                parse_args(["--without", empty_case, "claude"]).unwrap_err(),
+                CliError::EmptyName("--without".into())
+            );
+        }
+
+        // Spaces are not trimmed
+        match parse_args(["--without", "docker, flutter", "claude"]).unwrap() {
+            CliCommand::Run(opts) => {
+                assert_eq!(opts.without_toolchains, vec!["docker", " flutter"]);
             }
             _ => panic!("Expected CliCommand::Run"),
         }

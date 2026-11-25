@@ -31,6 +31,7 @@ fn main() -> ExitCode {
         }
         CliCommand::Doctor {
             with_toolchains,
+            without_toolchains: _,
             profiles,
         } => {
             if run_doctor(&with_toolchains, &profiles) {
