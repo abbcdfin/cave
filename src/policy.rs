@@ -276,6 +276,63 @@ pub fn merge_user_config(config: &mut ConfigData, user_config: UserConfigData) {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectedToolchain {
+    pub name: String,
+    pub explicit: bool,
+}
+
+pub fn select_toolchains(
+    with: &[String],
+    without: &[String],
+    config: &ConfigData,
+) -> Result<Vec<SelectedToolchain>, String> {
+    for name in with {
+        if name.is_empty() || !config.toolchains.contains_key(name) {
+            return Err(format!("Error: unknown toolchain '{name}'"));
+        }
+    }
+    for name in without {
+        if name.is_empty() || !config.toolchains.contains_key(name) {
+            return Err(format!("Error: unknown toolchain '{name}'"));
+        }
+    }
+    for name in with {
+        if without.contains(name) {
+            return Err(format!(
+                "Error: toolchain '{name}' cannot be specified in both --with and --without"
+            ));
+        }
+    }
+
+    let mut default_names: Vec<String> = config
+        .toolchains
+        .iter()
+        .filter(|(_, tc)| tc.default)
+        .map(|(name, _)| name.clone())
+        .collect();
+    default_names.sort();
+
+    let mut selected = Vec::new();
+    for name in default_names {
+        if !without.contains(&name) {
+            let explicit = with.contains(&name);
+            selected.push(SelectedToolchain { name, explicit });
+        }
+    }
+
+    for name in with {
+        if !selected.iter().any(|s| &s.name == name) {
+            selected.push(SelectedToolchain {
+                name: name.clone(),
+                explicit: true,
+            });
+        }
+    }
+
+    Ok(selected)
+}
+
 pub fn agent_basename(agent_cmd: &OsStr) -> &str {
     Path::new(agent_cmd)
         .file_name()
@@ -1783,6 +1840,107 @@ mod tests {
         // When closed, check_tcp_port returns false
         drop(listener);
         assert!(!check_tcp_port(&addr, 50));
+    }
+
+    #[test]
+    fn test_select_toolchains_order_dedup_without_and_conflicts() {
+        let mut config = load_config();
+        config.toolchains.insert(
+            "beta".into(),
+            ToolchainConfig {
+                default: true,
+                ..Default::default()
+            },
+        );
+        config.toolchains.insert(
+            "alpha".into(),
+            ToolchainConfig {
+                default: true,
+                ..Default::default()
+            },
+        );
+        config.toolchains.insert(
+            "gamma".into(),
+            ToolchainConfig {
+                default: false,
+                ..Default::default()
+            },
+        );
+
+        // Default toolchains come first in sorted name order, then --with in CLI order
+        let sel = select_toolchains(&["gamma".into(), "flutter".into()], &[], &config).unwrap();
+        assert_eq!(
+            sel,
+            vec![
+                SelectedToolchain {
+                    name: "alpha".into(),
+                    explicit: false
+                },
+                SelectedToolchain {
+                    name: "beta".into(),
+                    explicit: false
+                },
+                SelectedToolchain {
+                    name: "gamma".into(),
+                    explicit: true
+                },
+                SelectedToolchain {
+                    name: "flutter".into(),
+                    explicit: true
+                },
+            ]
+        );
+
+        // --without removes default; naming non-default in --without changes nothing
+        let sel_wo =
+            select_toolchains(&["gamma".into()], &["alpha".into(), "flutter".into()], &config)
+                .unwrap();
+        assert_eq!(
+            sel_wo,
+            vec![
+                SelectedToolchain {
+                    name: "beta".into(),
+                    explicit: false
+                },
+                SelectedToolchain {
+                    name: "gamma".into(),
+                    explicit: true
+                },
+            ]
+        );
+
+        // Default toolchain also passed in --with stays at its default position, selected once, with explicit = true
+        let sel_both =
+            select_toolchains(&["beta".into(), "gamma".into(), "gamma".into()], &[], &config)
+                .unwrap();
+        assert_eq!(
+            sel_both,
+            vec![
+                SelectedToolchain {
+                    name: "alpha".into(),
+                    explicit: false
+                },
+                SelectedToolchain {
+                    name: "beta".into(),
+                    explicit: true
+                },
+                SelectedToolchain {
+                    name: "gamma".into(),
+                    explicit: true
+                },
+            ]
+        );
+
+        // Unknown --without or --with exits with error
+        let err_wo = select_toolchains(&[], &["unknown_tc".into()], &config).unwrap_err();
+        assert!(err_wo.contains("unknown toolchain 'unknown_tc'"), "got: {err_wo}");
+        let err_w = select_toolchains(&["unknown_tc".into()], &[], &config).unwrap_err();
+        assert!(err_w.contains("unknown toolchain 'unknown_tc'"), "got: {err_w}");
+
+        // Conflict between --with and --without is fatal
+        let err_conflict =
+            select_toolchains(&["alpha".into()], &["alpha".into()], &config).unwrap_err();
+        assert!(err_conflict.contains("alpha"), "got: {err_conflict}");
     }
 
     #[test]
