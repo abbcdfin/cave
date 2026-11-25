@@ -2,8 +2,9 @@ use cave::bwrap::{check_bwrap_available, exec_bwrap, render_args};
 use cave::cli::{parse_args, print_help, print_version, run_doctor, CliCommand};
 use cave::policy::{
     agent_basename, build_mount_plan, check_tcp_port, load_effective_config, prepare_host_state,
-    resolve_profile, resolve_ssh_socket, resolve_toolchain, select_profiles, validate_entry_status,
-    MissingBehavior, SshSocket, SystemLookup,
+    resolve_profile, resolve_ssh_socket, resolve_toolchain, select_profiles, select_toolchains,
+    validate_entry_status, validate_socket_status, EntryResolution, MissingBehavior, SshSocket,
+    SystemLookup,
 };
 use std::env;
 use std::path::PathBuf;
@@ -31,9 +32,10 @@ fn main() -> ExitCode {
         }
         CliCommand::Doctor {
             with_toolchains,
+            without_toolchains,
             profiles,
         } => {
-            if run_doctor(&with_toolchains, &profiles) {
+            if run_doctor(&with_toolchains, &without_toolchains, &profiles) {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::from(1)
@@ -83,12 +85,17 @@ fn main() -> ExitCode {
                 }
             };
 
-            for name in &opts.with_toolchains {
-                if !config.toolchains.contains_key(name) {
-                    eprintln!("Error: unknown toolchain '{name}'");
+            let selected_toolchains = match select_toolchains(
+                &opts.with_toolchains,
+                &opts.without_toolchains,
+                &config,
+            ) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("{e}");
                     return ExitCode::from(1);
                 }
-            }
+            };
 
             // 2. Resolve every entry of every selected profile and toolchain, and run all fatal checks
             let mut warnings = Vec::new();
@@ -125,9 +132,42 @@ fn main() -> ExitCode {
             }
 
             let mut resolved_toolchains = Vec::new();
-            for name in &opts.with_toolchains {
+            let mut active_toolchain_names = Vec::new();
+            for sel in &selected_toolchains {
+                let name = &sel.name;
                 let tc = &config.toolchains[name];
                 let report = resolve_toolchain(name, tc, &home, &SystemLookup);
+
+                // 1. Check `requires` first (InvalidRootOrHome is always fatal; missing/unresolved
+                // skips silently for default-only toolchains and is fatal for --with toolchains)
+                for req in &report.requires {
+                    if matches!(req.status, EntryResolution::InvalidRootOrHome(_))
+                        && let Err(e) = validate_entry_status(
+                            "toolchain",
+                            name,
+                            &req.raw,
+                            &req.status,
+                            MissingBehavior::Fatal,
+                            &mut warnings,
+                        )
+                    {
+                        eprintln!("{e}");
+                        return ExitCode::from(1);
+                    }
+                }
+
+                if !sel.explicit
+                    && report.requires.iter().any(|req| {
+                        matches!(
+                            req.status,
+                            EntryResolution::Unresolved | EntryResolution::Missing(_)
+                        )
+                    })
+                {
+                    // Default-only toolchain whose requires fail is skipped silently
+                    continue;
+                }
+
                 for req in &report.requires {
                     if let Err(e) = validate_entry_status(
                         "toolchain",
@@ -167,7 +207,16 @@ fn main() -> ExitCode {
                         return ExitCode::from(1);
                     }
                 }
+                for entry in &report.sockets {
+                    if let Err(e) =
+                        validate_socket_status(name, &entry.raw, &entry.status, &mut warnings)
+                    {
+                        eprintln!("{e}");
+                        return ExitCode::from(1);
+                    }
+                }
                 resolved_toolchains.push(report.to_resolved_toolchain());
+                active_toolchain_names.push(name.clone());
             }
 
             // 3. Emit non-fatal warnings and perform TCP checks now that all fatal checks passed
@@ -182,7 +231,7 @@ fn main() -> ExitCode {
                 eprintln!("{w}");
             }
 
-            for name in &opts.with_toolchains {
+            for name in &active_toolchain_names {
                 for tcp in &config.toolchains[name].check_tcp {
                     if !check_tcp_port(&tcp.addr, 50) {
                         eprintln!(

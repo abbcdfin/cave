@@ -16,6 +16,7 @@ pub enum CliCommand {
     Version,
     Doctor {
         with_toolchains: Vec<String>,
+        without_toolchains: Vec<String>,
         profiles: Vec<String>,
     },
 }
@@ -27,6 +28,7 @@ pub struct RunOptions {
     pub agent_args: Vec<OsString>,
     pub no_ssh: bool,
     pub with_toolchains: Vec<String>,
+    pub without_toolchains: Vec<String>,
     pub profiles: Vec<String>,
 }
 
@@ -50,7 +52,7 @@ impl fmt::Display for CliError {
             }
             CliError::UnknownOption(opt) => write!(f, "Error: unknown option '{opt}'"),
             CliError::MissingOptionValue(opt) => {
-                if opt == "--with" || opt == "--profile" {
+                if opt == "--with" || opt == "--without" || opt == "--profile" {
                     write!(f, "Error: option '{opt}' requires a name argument")
                 } else {
                     write!(f, "Error: option '{opt}' requires a path argument")
@@ -90,6 +92,7 @@ where
     let mut iter = args.into_iter().map(Into::into);
     let mut extra_dirs = Vec::new();
     let mut with_toolchains = Vec::new();
+    let mut without_toolchains = Vec::new();
     let mut profiles = Vec::new();
     let mut no_ssh = false;
     let mut is_doctor = false;
@@ -106,6 +109,12 @@ where
                     .next()
                     .ok_or_else(|| CliError::MissingOptionValue("--with".into()))?;
                 with_toolchains.extend(parse_name_list("--with", val)?);
+            }
+            Some("--without") => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| CliError::MissingOptionValue("--without".into()))?;
+                without_toolchains.extend(parse_name_list("--without", val)?);
             }
             Some("--profile") => {
                 let val = iter
@@ -135,6 +144,7 @@ where
                 if is_doctor {
                     return Ok(CliCommand::Doctor {
                         with_toolchains,
+                        without_toolchains,
                         profiles,
                     });
                 }
@@ -148,6 +158,7 @@ where
                     agent_args,
                     no_ssh,
                     with_toolchains,
+                    without_toolchains,
                     profiles,
                 }));
             }
@@ -158,6 +169,7 @@ where
                 if is_doctor {
                     return Ok(CliCommand::Doctor {
                         with_toolchains,
+                        without_toolchains,
                         profiles,
                     });
                 }
@@ -169,6 +181,7 @@ where
                     agent_args,
                     no_ssh,
                     with_toolchains,
+                    without_toolchains,
                     profiles,
                 }));
             }
@@ -178,6 +191,7 @@ where
     if is_doctor {
         Ok(CliCommand::Doctor {
             with_toolchains,
+            without_toolchains,
             profiles,
         })
     } else {
@@ -220,6 +234,7 @@ Options:
     --ro-dir PATH    Mount PATH read-only at its host path (repeatable)
     --profile NAME   Add agent profile NAME (repeatable, comma-separated)
     --with NAME      Enable toolchain NAME (repeatable, comma-separated)
+    --without NAME   Disable default toolchain NAME (repeatable, comma-separated)
     --no-ssh         Disable forwarding the host SSH agent socket
     --doctor         Check system prerequisites and sandbox capabilities
     -h, --help       Print help information
@@ -304,7 +319,67 @@ fn print_doctor_entry(
     }
 }
 
-pub fn run_doctor(with_toolchains: &[String], profiles: &[String]) -> bool {
+fn print_doctor_socket(
+    raw: &str,
+    status: &crate::policy::SocketResolution,
+    ok: &mut bool,
+) {
+    use crate::policy::{expand_string, SocketResolution, SystemLookup};
+
+    let expanded = expand_string(raw, &SystemLookup);
+    let endpoint_label = match expanded.as_deref() {
+        Some(ep) if ep != raw => format!("'{raw}' ({ep})"),
+        _ => format!("'{raw}'"),
+    };
+
+    match status {
+        SocketResolution::UnixFound(p) => match std::os::unix::net::UnixStream::connect(p) {
+            Ok(_) => {
+                println!(
+                    "    [OK] socket: {endpoint_label} -> {} (RO, connect OK)",
+                    p.display()
+                );
+            }
+            Err(e) => {
+                println!(
+                    "    [WARN] socket: {endpoint_label} -> {} (RO, connect failed: {e})",
+                    p.display()
+                );
+            }
+        },
+        SocketResolution::UnixMissing(p) => {
+            println!(
+                "    [WARN] socket: {endpoint_label} -> {} (missing or not a socket, skipped)",
+                p.display()
+            );
+        }
+        SocketResolution::NonUnix(ep) => {
+            println!("    [OK] socket: '{raw}' -> {ep} (not mounted; non-unix endpoint)");
+        }
+        SocketResolution::Unresolved => {
+            if let Some(ep) = expanded {
+                println!(
+                    "    [WARN] socket: '{raw}' ({ep}) (does not resolve as socket URI, skipped)"
+                );
+            } else {
+                println!("    [WARN] socket: '{raw}' (does not resolve, skipped)");
+            }
+        }
+        SocketResolution::InvalidRootOrHome(p) => {
+            println!(
+                "    [FAIL] socket: {endpoint_label} -> {} (resolves to /, $HOME, or a folder containing $HOME)",
+                p.display()
+            );
+            *ok = false;
+        }
+    }
+}
+
+pub fn run_doctor(
+    with_toolchains: &[String],
+    without_toolchains: &[String],
+    profiles: &[String],
+) -> bool {
     println!("cave doctor: inspecting system prerequisites and sandbox environment...\n");
     let mut ok = true;
 
@@ -351,13 +426,17 @@ pub fn run_doctor(with_toolchains: &[String], profiles: &[String]) -> bool {
         None
     };
 
-    // 4. Check /var/run is a symlink to /run (Docker socket leak check)
+    // 4. Check /var/run is a symlink to /run (Docker socket leak check under --without docker)
     let var_run = Path::new("/var/run");
     if let Ok(meta) = fs::symlink_metadata(var_run) {
         if meta.file_type().is_symlink() {
-            println!("  [OK] /var/run is a symlink to /run (Docker socket not exposed via /var bind)");
+            println!(
+                "  [OK] /var/run is a symlink to /run (keeps Docker socket hidden under --without docker)"
+            );
         } else {
-            println!("  [WARN] /var/run is a real directory, not a symlink! Read-only /var bind may expose host Docker socket.");
+            println!(
+                "  [WARN] /var/run is a real directory, not a symlink! Read-only /var bind may expose host Docker socket even under --without docker."
+            );
         }
     } else {
         println!("  [OK] /var/run is absent or inaccessible");
@@ -393,6 +472,7 @@ pub fn run_doctor(with_toolchains: &[String], profiles: &[String]) -> bool {
                 ],
                 no_ssh: false,
                 with_toolchains: vec![],
+                without_toolchains: vec![],
                 profiles: vec![],
             };
             let plan = crate::policy::build_mount_plan(&test_opts, home, &cwd, uid, config, None, &[], &[]);
@@ -414,6 +494,7 @@ pub fn run_doctor(with_toolchains: &[String], profiles: &[String]) -> bool {
                         ],
                         no_ssh: false,
                         with_toolchains: vec![],
+                        without_toolchains: vec![],
                         profiles: vec![],
                     };
                     let ext_plan = crate::policy::build_mount_plan(&ext_opts, home, &cwd, uid, config, None, &[], &[]);
@@ -449,6 +530,7 @@ pub fn run_doctor(with_toolchains: &[String], profiles: &[String]) -> bool {
                     ],
                     no_ssh: false,
                     with_toolchains: vec![],
+                    without_toolchains: vec![],
                     profiles: vec![],
                 };
                 let ssh_cfg_plan = crate::policy::build_mount_plan(&ssh_cfg_opts, home, &cwd, uid, config, None, &[], &[]);
@@ -491,6 +573,7 @@ pub fn run_doctor(with_toolchains: &[String], profiles: &[String]) -> bool {
                             agent_args: vec![std::ffi::OsString::from("-l")],
                             no_ssh: false,
                             with_toolchains: vec![],
+                            without_toolchains: vec![],
                             profiles: vec![],
                         };
                         let ssh_plan = crate::policy::build_mount_plan(
@@ -580,7 +663,12 @@ pub fn run_doctor(with_toolchains: &[String], profiles: &[String]) -> bool {
             tc_names.sort();
             for name in tc_names {
                 let tc = &config.toolchains[name];
-                println!("    [{name}]");
+                if tc.default {
+                    println!("    [{name}] (on by default)");
+                } else {
+                    println!("    [{name}]");
+                }
+                println!("      default:   {}", tc.default);
                 if !tc.requires.is_empty() {
                     println!("      requires:  {:?}", tc.requires);
                 }
@@ -590,6 +678,9 @@ pub fn run_doctor(with_toolchains: &[String], profiles: &[String]) -> bool {
                 if !tc.runtime.is_empty() {
                     println!("      runtime:   {:?}", tc.runtime);
                 }
+                if !tc.sockets.is_empty() {
+                    println!("      sockets:   {:?}", tc.sockets);
+                }
                 if !tc.check_tcp.is_empty() {
                     let tcp_repr: Vec<_> = tc.check_tcp.iter().map(|t| format!("{} ({})", t.addr, t.hint)).collect();
                     println!("      check_tcp: {:?}", tcp_repr);
@@ -598,26 +689,67 @@ pub fn run_doctor(with_toolchains: &[String], profiles: &[String]) -> bool {
         }
     }
 
-    // 8. Toolchain diagnostics if requested via --with
-    if !with_toolchains.is_empty() {
-        println!();
-        println!("Requested toolchain diagnostics (--with):");
-        if let (Some(home), Some(config)) = (&home_path, &effective_config) {
-            for name in with_toolchains {
-                if let Some(tc) = config.toolchains.get(name) {
-                    println!("  Toolchain '{name}':");
-                    let report = crate::policy::resolve_toolchain(name, tc, home, &crate::policy::SystemLookup);
+    // 8. Toolchain diagnostics (same selection as a session: default + --with, minus --without)
+    if let (Some(home), Some(config)) = (&home_path, &effective_config) {
+        match crate::policy::select_toolchains(with_toolchains, without_toolchains, config) {
+            Err(err) => {
+                println!();
+                println!("Toolchain diagnostics:");
+                let msg = err.strip_prefix("Error: ").unwrap_or(&err);
+                println!("  [FAIL] {msg}");
+                ok = false;
+            }
+            Ok(selected) if !selected.is_empty() => {
+                println!();
+                println!("Toolchain diagnostics:");
+                for sel in &selected {
+                    let name = &sel.name;
+                    let tc = &config.toolchains[name];
+                    let origin = match (tc.default, sel.explicit) {
+                        (true, false) => "on by default",
+                        (true, true) => "on by default, --with",
+                        (false, true) => "--with",
+                        (false, false) => "selected",
+                    };
+                    println!("  Toolchain '{name}' ({origin}):");
+                    let report = crate::policy::resolve_toolchain(
+                        name,
+                        tc,
+                        home,
+                        &crate::policy::SystemLookup,
+                    );
 
+                    let req_missing = if sel.explicit {
+                        crate::policy::MissingBehavior::Fatal
+                    } else {
+                        crate::policy::MissingBehavior::WarnAndSkip
+                    };
                     for req in &report.requires {
                         print_doctor_entry(
                             "requires",
                             &req.raw,
                             &req.status,
                             "found",
-                            crate::policy::MissingBehavior::Fatal,
+                            req_missing,
                             &mut ok,
                         );
                     }
+
+                    if !sel.explicit
+                        && report.requires.iter().any(|req| {
+                            matches!(
+                                req.status,
+                                crate::policy::EntryResolution::Unresolved
+                                    | crate::policy::EntryResolution::Missing(_)
+                            )
+                        })
+                    {
+                        println!(
+                            "    [WARN] toolchain '{name}' skipped (default toolchain requirements not met)"
+                        );
+                        continue;
+                    }
+
                     for entry in &report.rw_cache {
                         print_doctor_entry(
                             "rw_cache",
@@ -638,6 +770,9 @@ pub fn run_doctor(with_toolchains: &[String], profiles: &[String]) -> bool {
                             &mut ok,
                         );
                     }
+                    for entry in &report.sockets {
+                        print_doctor_socket(&entry.raw, &entry.status, &mut ok);
+                    }
 
                     for tcp in &tc.check_tcp {
                         if crate::policy::check_tcp_port(&tcp.addr, 50) {
@@ -649,11 +784,9 @@ pub fn run_doctor(with_toolchains: &[String], profiles: &[String]) -> bool {
                             );
                         }
                     }
-                } else {
-                    println!("  [FAIL] unknown toolchain '{name}'");
-                    ok = false;
                 }
             }
+            Ok(_) => {}
         }
     }
 
@@ -741,6 +874,7 @@ mod tests {
             parse_args(["--doctor"]).unwrap(),
             CliCommand::Doctor {
                 with_toolchains: vec![],
+                without_toolchains: vec![],
                 profiles: vec![],
             }
         );
@@ -773,6 +907,7 @@ mod tests {
             cmd,
             CliCommand::Doctor {
                 with_toolchains: vec!["flutter".into()],
+                without_toolchains: vec![],
                 profiles: vec![],
             }
         );
@@ -783,6 +918,7 @@ mod tests {
             cmd,
             CliCommand::Doctor {
                 with_toolchains: vec!["flutter".into()],
+                without_toolchains: vec![],
                 profiles: vec![],
             }
         );
@@ -832,6 +968,7 @@ mod tests {
             parse_args(["--doctor", "--profile", "claude,codex"]).unwrap(),
             CliCommand::Doctor {
                 with_toolchains: vec![],
+                without_toolchains: vec![],
                 profiles: vec!["claude".into(), "codex".into()],
             }
         );
@@ -852,6 +989,58 @@ mod tests {
         match parse_args(["--profile", "claude, codex", "tmux"]).unwrap() {
             CliCommand::Run(opts) => {
                 assert_eq!(opts.profiles, vec!["claude", " codex"]);
+            }
+            _ => panic!("Expected CliCommand::Run"),
+        }
+    }
+
+    #[test]
+    fn test_parse_args_without_toolchains() {
+        let cmd_single = parse_args(["--without", "docker", "claude"]).unwrap();
+        match cmd_single {
+            CliCommand::Run(opts) => {
+                assert_eq!(opts.agent_cmd, OsString::from("claude"));
+                assert_eq!(opts.without_toolchains, vec!["docker"]);
+            }
+            _ => panic!("Expected CliCommand::Run"),
+        }
+
+        let cmd_comma = parse_args(["--without", "docker,flutter", "claude"]).unwrap();
+        let cmd_repeat =
+            parse_args(["--without", "docker", "--without", "flutter", "claude"]).unwrap();
+        assert_eq!(cmd_comma, cmd_repeat);
+        match cmd_comma {
+            CliCommand::Run(opts) => {
+                assert_eq!(opts.without_toolchains, vec!["docker", "flutter"]);
+            }
+            _ => panic!("Expected CliCommand::Run"),
+        }
+
+        assert_eq!(
+            parse_args(["--doctor", "--without", "docker"]).unwrap(),
+            CliCommand::Doctor {
+                with_toolchains: vec![],
+                without_toolchains: vec!["docker".into()],
+                profiles: vec![],
+            }
+        );
+
+        assert_eq!(
+            parse_args(["--without"]).unwrap_err(),
+            CliError::MissingOptionValue("--without".into())
+        );
+
+        for empty_case in ["", "docker,,flutter", ",docker", "docker,"] {
+            assert_eq!(
+                parse_args(["--without", empty_case, "claude"]).unwrap_err(),
+                CliError::EmptyName("--without".into())
+            );
+        }
+
+        // Spaces are not trimmed
+        match parse_args(["--without", "docker, flutter", "claude"]).unwrap() {
+            CliCommand::Run(opts) => {
+                assert_eq!(opts.without_toolchains, vec!["docker", " flutter"]);
             }
             _ => panic!("Expected CliCommand::Run"),
         }

@@ -41,11 +41,15 @@ pub struct TcpCheckConfig {
 #[derive(Debug, Deserialize, Clone, Default, PartialEq, Eq)]
 pub struct ToolchainConfig {
     #[serde(default)]
+    pub default: bool,
+    #[serde(default)]
     pub requires: Vec<String>,
     #[serde(default)]
     pub rw_cache: Vec<String>,
     #[serde(default)]
     pub runtime: Vec<String>,
+    #[serde(default)]
+    pub sockets: Vec<String>,
     #[serde(default)]
     pub check_tcp: Vec<TcpCheckConfig>,
 }
@@ -53,11 +57,15 @@ pub struct ToolchainConfig {
 #[derive(Debug, Deserialize, Clone, Default, PartialEq, Eq)]
 pub struct UserToolchainConfig {
     #[serde(default)]
+    pub default: Option<bool>,
+    #[serde(default)]
     pub requires: Vec<String>,
     #[serde(default)]
     pub rw_cache: Vec<String>,
     #[serde(default)]
     pub runtime: Vec<String>,
+    #[serde(default)]
+    pub sockets: Vec<String>,
     #[serde(default)]
     pub check_tcp: Vec<TcpCheckConfig>,
 }
@@ -67,6 +75,7 @@ pub struct ResolvedToolchain {
     pub name: String,
     pub rw_cache: Vec<PathBuf>,
     pub runtime: Vec<PathBuf>,
+    pub sockets: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -242,6 +251,9 @@ pub fn merge_user_config(config: &mut ConfigData, user_config: UserConfigData) {
 
     for (name, user_tc) in user_config.toolchains {
         let entry = config.toolchains.entry(name).or_default();
+        if let Some(d) = user_tc.default {
+            entry.default = d;
+        }
         for req in user_tc.requires {
             if !entry.requires.contains(&req) {
                 entry.requires.push(req);
@@ -261,12 +273,74 @@ pub fn merge_user_config(config: &mut ConfigData, user_config: UserConfigData) {
                 entry.runtime.push(ro);
             }
         }
+        for sock in user_tc.sockets {
+            if !entry.sockets.contains(&sock) {
+                entry.sockets.push(sock);
+            }
+        }
         for tcp in user_tc.check_tcp {
             if !entry.check_tcp.iter().any(|x| x.addr == tcp.addr) {
                 entry.check_tcp.push(tcp);
             }
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectedToolchain {
+    pub name: String,
+    pub explicit: bool,
+}
+
+pub fn select_toolchains(
+    with: &[String],
+    without: &[String],
+    config: &ConfigData,
+) -> Result<Vec<SelectedToolchain>, String> {
+    for name in with {
+        if name.is_empty() || !config.toolchains.contains_key(name) {
+            return Err(format!("Error: unknown toolchain '{name}'"));
+        }
+    }
+    for name in without {
+        if name.is_empty() || !config.toolchains.contains_key(name) {
+            return Err(format!("Error: unknown toolchain '{name}'"));
+        }
+    }
+    for name in with {
+        if without.contains(name) {
+            return Err(format!(
+                "Error: toolchain '{name}' cannot be specified in both --with and --without"
+            ));
+        }
+    }
+
+    let mut default_names: Vec<String> = config
+        .toolchains
+        .iter()
+        .filter(|(_, tc)| tc.default)
+        .map(|(name, _)| name.clone())
+        .collect();
+    default_names.sort();
+
+    let mut selected = Vec::new();
+    for name in default_names {
+        if !without.contains(&name) {
+            let explicit = with.contains(&name);
+            selected.push(SelectedToolchain { name, explicit });
+        }
+    }
+
+    for name in with {
+        if !selected.iter().any(|s| &s.name == name) {
+            selected.push(SelectedToolchain {
+                name: name.clone(),
+                explicit: true,
+            });
+        }
+    }
+
+    Ok(selected)
 }
 
 pub fn agent_basename(agent_cmd: &OsStr) -> &str {
@@ -571,11 +645,55 @@ pub fn validate_entry_status(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SocketResolution {
+    UnixFound(PathBuf),
+    UnixMissing(PathBuf),
+    NonUnix(String),
+    Unresolved,
+    InvalidRootOrHome(PathBuf),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedSocketEntry {
+    pub raw: String,
+    pub status: SocketResolution,
+}
+
+pub fn validate_socket_status(
+    owner_name: &str,
+    raw: &str,
+    status: &SocketResolution,
+    warnings: &mut Vec<String>,
+) -> Result<(), String> {
+    match status {
+        SocketResolution::UnixFound(_) | SocketResolution::NonUnix(_) => Ok(()),
+        SocketResolution::InvalidRootOrHome(p) => Err(format!(
+            "Error: toolchain '{owner_name}' entry '{raw}' resolves to '{}', which is invalid (cannot mount /, $HOME, or a folder containing $HOME).",
+            p.display()
+        )),
+        SocketResolution::Unresolved => {
+            warnings.push(format!(
+                "Warning: toolchain '{owner_name}' socket '{raw}' does not resolve; skipping."
+            ));
+            Ok(())
+        }
+        SocketResolution::UnixMissing(p) => {
+            warnings.push(format!(
+                "Warning: toolchain '{owner_name}' socket '{raw}' at '{}' is missing or not a socket; skipping.",
+                p.display()
+            ));
+            Ok(())
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolchainResolutionReport {
     pub name: String,
     pub requires: Vec<ResolvedToolchainEntry>,
     pub rw_cache: Vec<ResolvedToolchainEntry>,
     pub runtime: Vec<ResolvedToolchainEntry>,
+    pub sockets: Vec<ResolvedSocketEntry>,
 }
 
 impl ToolchainResolutionReport {
@@ -598,8 +716,33 @@ impl ToolchainResolutionReport {
                     _ => None,
                 })
                 .collect(),
+            sockets: self
+                .sockets
+                .iter()
+                .filter_map(|e| match &e.status {
+                    SocketResolution::UnixFound(p) => Some(p.clone()),
+                    _ => None,
+                })
+                .collect(),
         }
     }
+}
+
+fn find_invalid_root_or_home(normalized: &Path, home: &Path) -> Option<PathBuf> {
+    let canonical_home = fs::canonicalize(home).ok();
+    let covers_home = |p: &Path| {
+        p == Path::new("/")
+            || home.starts_with(p)
+            || canonical_home.as_deref().is_some_and(|h| h.starts_with(p))
+    };
+    // Check the path as written and, when it exists, where it really points: a symlink to $HOME mounts $HOME
+    let real = fs::canonicalize(normalized).ok();
+    for candidate in std::iter::once(normalized).chain(real.as_deref()) {
+        if covers_home(candidate) {
+            return Some(candidate.to_path_buf());
+        }
+    }
+    None
 }
 
 pub fn resolve_entry<L: ExpansionLookup + ?Sized>(
@@ -616,23 +759,45 @@ pub fn resolve_entry<L: ExpansionLookup + ?Sized>(
         home.join(expanded)
     };
     let normalized = normalize_path_lexical(&path);
-    let canonical_home = fs::canonicalize(home).ok();
-    let covers_home = |p: &Path| {
-        p == Path::new("/")
-            || home.starts_with(p)
-            || canonical_home.as_deref().is_some_and(|h| h.starts_with(p))
-    };
-    // Check the path as written and, when it exists, where it really points: a symlink to $HOME mounts $HOME
-    let real = fs::canonicalize(&normalized).ok();
-    for candidate in std::iter::once(&normalized).chain(real.as_ref()) {
-        if covers_home(candidate) {
-            return EntryResolution::InvalidRootOrHome(candidate.clone());
-        }
+    if let Some(bad) = find_invalid_root_or_home(&normalized, home) {
+        return EntryResolution::InvalidRootOrHome(bad);
     }
     if normalized.exists() {
         EntryResolution::Found(normalized)
     } else {
         EntryResolution::Missing(normalized)
+    }
+}
+
+pub fn resolve_socket_entry<L: ExpansionLookup + ?Sized>(
+    entry: &str,
+    home: &Path,
+    lookup: &L,
+) -> SocketResolution {
+    let Some(expanded) = expand_string(entry, lookup) else {
+        return SocketResolution::Unresolved;
+    };
+    let Some((scheme, rest)) = expanded.split_once("://") else {
+        return SocketResolution::Unresolved;
+    };
+    if scheme.is_empty() {
+        return SocketResolution::Unresolved;
+    }
+    if scheme != "unix" {
+        return SocketResolution::NonUnix(expanded);
+    }
+    if rest.is_empty() || !rest.starts_with('/') {
+        return SocketResolution::Unresolved;
+    }
+    let normalized = normalize_path_lexical(&PathBuf::from(rest));
+    if let Some(bad) = find_invalid_root_or_home(&normalized, home) {
+        return SocketResolution::InvalidRootOrHome(bad);
+    }
+    if normalized.exists() && is_socket(&normalized) {
+        let canonical = fs::canonicalize(&normalized).unwrap_or(normalized);
+        SocketResolution::UnixFound(canonical)
+    } else {
+        SocketResolution::UnixMissing(normalized)
     }
 }
 
@@ -669,11 +834,21 @@ pub fn resolve_toolchain<L: ExpansionLookup + ?Sized>(
         })
         .collect();
 
+    let sockets = tc
+        .sockets
+        .iter()
+        .map(|entry| ResolvedSocketEntry {
+            raw: entry.clone(),
+            status: resolve_socket_entry(entry, home, lookup),
+        })
+        .collect();
+
     ToolchainResolutionReport {
         name: name.to_string(),
         requires,
         rw_cache,
         runtime,
+        sockets,
     }
 }
 
@@ -857,6 +1032,16 @@ pub fn build_mount_plan(
                 });
             }
         }
+        // sockets (Read-Only) rendered after runtime
+        for p in &tc.sockets {
+            if p.exists() {
+                mounts.push(MountEntry {
+                    host_path: Some(p.clone()),
+                    target_path: p.clone(),
+                    kind: MountKind::BindReadOnly,
+                });
+            }
+        }
     }
 
     // 9. Current working directory (Read-Write at host path)
@@ -943,6 +1128,14 @@ mod tests {
         assert!(config.profiles.contains_key("aider"));
         assert!(config.profiles.contains_key("sh"));
         assert!(config.profiles.contains_key("bash"));
+        assert!(config.toolchains.contains_key("flutter"));
+        let docker = &config.toolchains["docker"];
+        assert!(docker.default);
+        assert_eq!(docker.requires, vec!["${bin:docker}"]);
+        assert_eq!(
+            docker.sockets,
+            vec!["${DOCKER_HOST:-unix:///var/run/docker.sock}"]
+        );
     }
 
     #[test]
@@ -983,6 +1176,7 @@ mod tests {
             agent_args: vec![],
             no_ssh: false,
             with_toolchains: vec![],
+            without_toolchains: vec![],
             profiles: vec![],
         };
 
@@ -1017,6 +1211,7 @@ mod tests {
             agent_args: vec![],
             no_ssh: false,
             with_toolchains: vec![],
+            without_toolchains: vec![],
             profiles: vec![],
         };
 
@@ -1147,6 +1342,7 @@ mod tests {
             agent_args: vec![],
             no_ssh: false,
             with_toolchains: vec![],
+            without_toolchains: vec![],
             profiles: vec![],
         };
 
@@ -1200,6 +1396,7 @@ mod tests {
             agent_args: vec![],
             no_ssh: false,
             with_toolchains: vec![],
+            without_toolchains: vec![],
             profiles: vec![],
         };
 
@@ -1249,6 +1446,7 @@ mod tests {
             agent_args: vec![],
             no_ssh: false,
             with_toolchains: vec![],
+            without_toolchains: vec![],
             profiles: vec![],
         };
 
@@ -1276,6 +1474,7 @@ mod tests {
             agent_args: vec![],
             no_ssh: true,
             with_toolchains: vec![],
+            without_toolchains: vec![],
             profiles: vec![],
         };
 
@@ -1305,6 +1504,7 @@ mod tests {
             agent_args: vec![],
             no_ssh: false,
             with_toolchains: vec![],
+            without_toolchains: vec![],
             profiles: vec![],
         };
 
@@ -1334,10 +1534,17 @@ mod tests {
             rw_cache = [".mytool/cache"]
             runtime = [".mytool/config"]
             check_tcp = [{ addr = "127.0.0.1:9999", hint = "run server" }]
+
+            [toolchains.defaulttool]
+            default = true
+            requires = ["bin/defaulttool"]
+            sockets = ["${DOCKER_HOST:-unix:///var/run/docker.sock}"]
         "#;
         let cfg: ConfigData = toml::from_str(toml_str).expect("toolchains parse cleanly");
         assert!(cfg.toolchains.contains_key("mytool"));
         let tc = &cfg.toolchains["mytool"];
+        assert!(!tc.default);
+        assert!(tc.sockets.is_empty());
         assert_eq!(tc.requires, vec!["bin/mytool"]);
         assert_eq!(tc.rw_cache, vec![".mytool/cache"]);
         assert_eq!(tc.runtime, vec![".mytool/config"]);
@@ -1348,6 +1555,11 @@ mod tests {
                 hint: "run server".into(),
             }]
         );
+
+        let dtc = &cfg.toolchains["defaulttool"];
+        assert!(dtc.default);
+        assert_eq!(dtc.requires, vec!["bin/defaulttool"]);
+        assert_eq!(dtc.sockets, vec!["${DOCKER_HOST:-unix:///var/run/docker.sock}"]);
     }
 
     #[test]
@@ -1366,10 +1578,26 @@ mod tests {
         config.toolchains.insert(
             "test_tc".into(),
             ToolchainConfig {
+                default: false,
                 requires: vec!["req1".into()],
                 rw_cache: vec!["cache1".into(), "moved_to_ro".into()],
                 runtime: vec!["ro1".into(), "moved_to_rw".into()],
+                sockets: vec!["unix:///run/s1.sock".into()],
                 check_tcp: vec![],
+            },
+        );
+        config.toolchains.insert(
+            "keep_default".into(),
+            ToolchainConfig {
+                default: true,
+                ..Default::default()
+            },
+        );
+        config.toolchains.insert(
+            "disable_default".into(),
+            ToolchainConfig {
+                default: true,
+                ..Default::default()
             },
         );
 
@@ -1377,20 +1605,42 @@ mod tests {
         user_config.toolchains.insert(
             "test_tc".into(),
             UserToolchainConfig {
+                default: Some(true),
                 requires: vec!["req2".into()],
                 rw_cache: vec!["moved_to_rw".into(), "new_cache".into()],
                 runtime: vec!["moved_to_ro".into(), "new_ro".into()],
+                sockets: vec!["unix:///run/s1.sock".into(), "unix:///run/s2.sock".into()],
                 check_tcp: vec![TcpCheckConfig {
                     addr: "127.0.0.1:5037".into(),
                     hint: "start adb".into(),
                 }],
             },
         );
+        user_config.toolchains.insert(
+            "keep_default".into(),
+            UserToolchainConfig {
+                default: None,
+                runtime: vec!["extra".into()],
+                ..Default::default()
+            },
+        );
+        user_config.toolchains.insert(
+            "disable_default".into(),
+            UserToolchainConfig {
+                default: Some(false),
+                ..Default::default()
+            },
+        );
 
         merge_user_config(&mut config, user_config);
 
         let merged = &config.toolchains["test_tc"];
+        assert!(merged.default);
         assert_eq!(merged.requires, vec!["req1", "req2"]);
+        assert_eq!(
+            merged.sockets,
+            vec!["unix:///run/s1.sock", "unix:///run/s2.sock"]
+        );
         // moved_to_rw moved from runtime into rw_cache
         assert!(!merged.runtime.contains(&"moved_to_rw".to_string()));
         assert!(merged.rw_cache.contains(&"moved_to_rw".to_string()));
@@ -1403,6 +1653,12 @@ mod tests {
 
         assert_eq!(merged.check_tcp.len(), 1);
         assert_eq!(merged.check_tcp[0].addr, "127.0.0.1:5037");
+
+        // Unspecified user default preserves built-in default = true
+        assert!(config.toolchains["keep_default"].default);
+        assert_eq!(config.toolchains["keep_default"].runtime, vec!["extra"]);
+        // Explicit user default = false overrides built-in default = true
+        assert!(!config.toolchains["disable_default"].default);
     }
 
     #[test]
@@ -1423,6 +1679,7 @@ mod tests {
             agent_args: vec![],
             no_ssh: false,
             with_toolchains: vec!["mytool".into()],
+            without_toolchains: vec![],
             profiles: vec![],
         };
 
@@ -1430,9 +1687,11 @@ mod tests {
         config.toolchains.insert(
             "mytool".into(),
             ToolchainConfig {
+                default: false,
                 requires: vec![],
                 rw_cache: vec![".mytool/cache".into(), ".mytool/missing_cache".into()],
                 runtime: vec![".mytool/sdk".into()],
+                sockets: vec![],
                 check_tcp: vec![],
             },
         );
@@ -1723,6 +1982,252 @@ mod tests {
     }
 
     #[test]
+    fn test_resolve_socket_entry_and_mount_order() {
+        use std::os::unix::fs::symlink;
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempdir().unwrap();
+        let home = dir.path().join("home");
+        let cwd = dir.path().join("project");
+        let sock_dir = dir.path().join("real_run");
+        let tc_runtime = home.join(".mytool").join("sdk");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&cwd).unwrap();
+        fs::create_dir_all(&sock_dir).unwrap();
+        fs::create_dir_all(&tc_runtime).unwrap();
+
+        let real_sock = sock_dir.join("docker.sock");
+        let _listener = UnixListener::bind(&real_sock).unwrap();
+        let link_sock = dir.path().join("link_docker.sock");
+        symlink(&real_sock, &link_sock).unwrap();
+
+        let regular_file = dir.path().join("not_a_socket");
+        fs::write(&regular_file, "plain file").unwrap();
+
+        let home_link = dir.path().join("home_link");
+        symlink(&home, &home_link).unwrap();
+
+        let mut vars = HashMap::new();
+        vars.insert("LINK_SOCK".into(), format!("unix://{}", link_sock.display()));
+        vars.insert("TCP_HOST".into(), "tcp://127.0.0.1:2375".into());
+        vars.insert("SSH_HOST".into(), "ssh://user@host".into());
+        vars.insert(
+            "FILE_SOCK".into(),
+            format!("unix://{}", regular_file.display()),
+        );
+        vars.insert("HOME_LINK".into(), format!("unix://{}", home_link.display()));
+        let lookup = MockLookup {
+            vars,
+            bins: HashMap::new(),
+        };
+
+        // 1. Symlinked unix:// socket resolves to canonical host path
+        let canonical_real_sock = fs::canonicalize(&real_sock).unwrap();
+        assert_eq!(
+            resolve_socket_entry("${LINK_SOCK}", &home, &lookup),
+            SocketResolution::UnixFound(canonical_real_sock.clone())
+        );
+
+        // 2. Non-unix schemes skip silently
+        let tcp_res = resolve_socket_entry("${TCP_HOST}", &home, &lookup);
+        assert_eq!(
+            tcp_res,
+            SocketResolution::NonUnix("tcp://127.0.0.1:2375".into())
+        );
+        let ssh_res = resolve_socket_entry("${SSH_HOST}", &home, &lookup);
+        assert_eq!(ssh_res, SocketResolution::NonUnix("ssh://user@host".into()));
+        let mut warnings = Vec::new();
+        validate_socket_status("docker", "${TCP_HOST}", &tcp_res, &mut warnings).unwrap();
+        validate_socket_status("docker", "${SSH_HOST}", &ssh_res, &mut warnings).unwrap();
+        assert!(warnings.is_empty());
+
+        // 3. Missing unix:// socket and regular file warn once naming toolchain, entry, and path
+        let missing_path = dir.path().join("absent.sock");
+        let missing_raw = format!("unix://{}", missing_path.display());
+        let missing_res = resolve_socket_entry(&missing_raw, &home, &lookup);
+        assert_eq!(
+            missing_res,
+            SocketResolution::UnixMissing(missing_path.clone())
+        );
+        validate_socket_status("docker", &missing_raw, &missing_res, &mut warnings).unwrap();
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("docker"));
+        assert!(warnings[0].contains(&missing_raw));
+        assert!(warnings[0].contains(&missing_path.display().to_string()));
+
+        let file_res = resolve_socket_entry("${FILE_SOCK}", &home, &lookup);
+        assert_eq!(file_res, SocketResolution::UnixMissing(regular_file.clone()));
+        validate_socket_status("docker", "${FILE_SOCK}", &file_res, &mut warnings).unwrap();
+        assert_eq!(warnings.len(), 2);
+
+        // 4. Schemeless, unresolved, empty unix://, and relative unix://path warn as unresolved
+        for bad_raw in ["no_scheme", "${MISSING_VAR}", "unix://", "unix://rel/sock"] {
+            let res = resolve_socket_entry(bad_raw, &home, &lookup);
+            assert_eq!(res, SocketResolution::Unresolved, "expected Unresolved for {bad_raw}");
+            let before = warnings.len();
+            validate_socket_status("docker", bad_raw, &res, &mut warnings).unwrap();
+            assert_eq!(warnings.len(), before + 1);
+        }
+
+        // 5. unix:/// and symlink to $HOME are fatal InvalidRootOrHome
+        assert!(matches!(
+            resolve_socket_entry("unix:///", &home, &lookup),
+            SocketResolution::InvalidRootOrHome(_)
+        ));
+        let home_link_res = resolve_socket_entry("${HOME_LINK}", &home, &lookup);
+        assert!(matches!(home_link_res, SocketResolution::InvalidRootOrHome(_)));
+        assert!(validate_socket_status("docker", "${HOME_LINK}", &home_link_res, &mut warnings).is_err());
+
+        // 6. Mount order: socket renders BindReadOnly after runtime and before cwd
+        let tc = ToolchainConfig {
+            default: false,
+            requires: vec![],
+            rw_cache: vec![],
+            runtime: vec![".mytool/sdk".into()],
+            sockets: vec!["${LINK_SOCK}".into(), "${TCP_HOST}".into()],
+            check_tcp: vec![],
+        };
+        let resolved_tc = resolve_toolchain("mytool", &tc, &home, &lookup).to_resolved_toolchain();
+        assert_eq!(resolved_tc.sockets, vec![canonical_real_sock.clone()]);
+
+        let opts = RunOptions {
+            extra_dirs: vec![],
+            agent_cmd: OsString::from("sh"),
+            agent_args: vec![],
+            no_ssh: false,
+            with_toolchains: vec!["mytool".into()],
+            without_toolchains: vec![],
+            profiles: vec![],
+        };
+        let config = load_config();
+        let plan = build_mount_plan(&opts, &home, &cwd, 1000, &config, None, &[], &[resolved_tc]);
+
+        let runtime_idx = plan
+            .mounts
+            .iter()
+            .position(|m| m.target_path == tc_runtime && m.kind == MountKind::BindReadOnly)
+            .expect("runtime mount must exist");
+        let sock_idx = plan
+            .mounts
+            .iter()
+            .position(|m| m.target_path == canonical_real_sock && m.kind == MountKind::BindReadOnly)
+            .expect("socket mount must exist as BindReadOnly");
+        let canonical_cwd = fs::canonicalize(&cwd).unwrap();
+        let cwd_idx = plan
+            .mounts
+            .iter()
+            .position(|m| m.target_path == canonical_cwd)
+            .expect("cwd mount must exist");
+
+        assert!(
+            runtime_idx < sock_idx && sock_idx < cwd_idx,
+            "socket ({sock_idx}) must mount after runtime ({runtime_idx}) and before cwd ({cwd_idx})"
+        );
+    }
+
+    #[test]
+    fn test_select_toolchains_order_dedup_without_and_conflicts() {
+        let mut config = load_config();
+        config.toolchains.retain(|_, tc| !tc.default);
+        config.toolchains.insert(
+            "beta".into(),
+            ToolchainConfig {
+                default: true,
+                ..Default::default()
+            },
+        );
+        config.toolchains.insert(
+            "alpha".into(),
+            ToolchainConfig {
+                default: true,
+                ..Default::default()
+            },
+        );
+        config.toolchains.insert(
+            "gamma".into(),
+            ToolchainConfig {
+                default: false,
+                ..Default::default()
+            },
+        );
+
+        // Default toolchains come first in sorted name order, then --with in CLI order
+        let sel = select_toolchains(&["gamma".into(), "flutter".into()], &[], &config).unwrap();
+        assert_eq!(
+            sel,
+            vec![
+                SelectedToolchain {
+                    name: "alpha".into(),
+                    explicit: false
+                },
+                SelectedToolchain {
+                    name: "beta".into(),
+                    explicit: false
+                },
+                SelectedToolchain {
+                    name: "gamma".into(),
+                    explicit: true
+                },
+                SelectedToolchain {
+                    name: "flutter".into(),
+                    explicit: true
+                },
+            ]
+        );
+
+        // --without removes default; naming non-default in --without changes nothing
+        let sel_wo =
+            select_toolchains(&["gamma".into()], &["alpha".into(), "flutter".into()], &config)
+                .unwrap();
+        assert_eq!(
+            sel_wo,
+            vec![
+                SelectedToolchain {
+                    name: "beta".into(),
+                    explicit: false
+                },
+                SelectedToolchain {
+                    name: "gamma".into(),
+                    explicit: true
+                },
+            ]
+        );
+
+        // Default toolchain also passed in --with stays at its default position, selected once, with explicit = true
+        let sel_both =
+            select_toolchains(&["beta".into(), "gamma".into(), "gamma".into()], &[], &config)
+                .unwrap();
+        assert_eq!(
+            sel_both,
+            vec![
+                SelectedToolchain {
+                    name: "alpha".into(),
+                    explicit: false
+                },
+                SelectedToolchain {
+                    name: "beta".into(),
+                    explicit: true
+                },
+                SelectedToolchain {
+                    name: "gamma".into(),
+                    explicit: true
+                },
+            ]
+        );
+
+        // Unknown --without or --with exits with error
+        let err_wo = select_toolchains(&[], &["unknown_tc".into()], &config).unwrap_err();
+        assert!(err_wo.contains("unknown toolchain 'unknown_tc'"), "got: {err_wo}");
+        let err_w = select_toolchains(&["unknown_tc".into()], &[], &config).unwrap_err();
+        assert!(err_w.contains("unknown toolchain 'unknown_tc'"), "got: {err_w}");
+
+        // Conflict between --with and --without is fatal
+        let err_conflict =
+            select_toolchains(&["alpha".into()], &["alpha".into()], &config).unwrap_err();
+        assert!(err_conflict.contains("alpha"), "got: {err_conflict}");
+    }
+
+    #[test]
     fn test_select_profiles_order_dedup_and_unknown() {
         let config = load_config();
 
@@ -1776,6 +2281,7 @@ mod tests {
             agent_args: vec![],
             no_ssh: false,
             with_toolchains: vec![],
+            without_toolchains: vec![],
             profiles: vec!["codex".into(), "claude".into()],
         };
         let selected = select_profiles(&opts.agent_cmd, &opts.profiles, &config).unwrap();

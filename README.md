@@ -83,11 +83,12 @@ cave options must come before the agent command; everything from the agent comma
 | `cave <agent>` | Runs the specified agent command inside the isolated environment |
 | `cave --profile <names> <cmd>` | Adds agent profiles (e.g. `claude,codex,agy`) beside the command (repeatable, comma-separated) |
 | `cave --with <toolchain> <agent>` | Adds a project toolchain (e.g. `flutter`) to the session (repeatable, comma-separated) |
+| `cave --without <toolchain> <agent>` | Disables a default toolchain (e.g. `docker`) for this session (repeatable, comma-separated) |
 | `cave --no-ssh <agent>` | Disables forwarding the host SSH agent socket for this session |
 | `cave --dir ../shared-lib claude` | Also allows read-write access to `../shared-lib` |
 | `cave --ro-dir ~/reference claude` | Also allows read-only access to `~/reference` |
 | `cave --version` | Prints version and build metadata |
-| `cave --doctor` | Inspects sandbox backend availability and diagnostics (`--profile`, `--with`) |
+| `cave --doctor` | Inspects sandbox backend availability and diagnostics (`--profile`, `--with`, `--without`) |
 
 ## Configuration
 
@@ -112,9 +113,18 @@ Run multiple agents together (e.g. `cave --profile claude,codex,agy tmux` or `sh
 - **Opt-out**: Pass `--no-ssh` before the agent command (`cave --no-ssh <agent>`) to disable forwarding for that session.
 - **Stale Sockets**: If `SSH_AUTH_SOCK` points to a missing or non-socket path, `cave` emits a warning to stderr and unsets the variable inside the sandbox without failing the session.
 
-### Toolchain Support (`--with NAME`)
+### Toolchain Support (`--with` / `--without`)
 
-Toolchains add project-specific SDKs, caches, and configuration to an agent session without cluttering the global default sandbox:
+Toolchains add project-specific SDKs, caches, sockets, and configuration to an agent session without cluttering the global defaults. Built-in toolchains are `docker` (on by default) and `flutter` (opt-in via `--with flutter`).
+
+#### Docker (on by default)
+
+- **Automatic Socket Forwarding**: Built-in `docker` (`default = true`) probes `DOCKER_HOST` or falls back to `unix:///var/run/docker.sock` when `docker` is on `PATH`, mounting a `unix://` socket read-only at its canonical host path.
+- **Credential Isolation**: `~/.docker` (which holds registry credentials) stays hidden on the private `$HOME` tmpfs.
+- **Opt-out**: Pass `--without docker` for a single session, or set `default = false` under `[toolchains.docker]` in `~/.config/cave/profiles.toml` to disable it permanently (re-enable per session with `--with docker`).
+- **Cost**: Through the host Docker daemon, an agent can reach every host file (e.g. `docker run -v /:/host`) and remove other projects' containers, images, or volumes.
+
+#### Flutter (`--with flutter`)
 
 - **Built-in `flutter`**:
   - Requires `${bin:flutter}` on `PATH` (resolves symlinks to locate the SDK root).
@@ -128,7 +138,7 @@ Toolchains add project-specific SDKs, caches, and configuration to an agent sess
   ADB_REJECT_KILL_SERVER=1 adb start-server
   ```
 - **Custom Toolchains**:
-  Define custom toolchains under `[toolchains.NAME]` in `~/.config/cave/profiles.toml`. Supports path expansion (`${VAR}`, `${VAR:-default}`, `${bin:NAME}`), `requires = [...]`, `rw_cache = [...]`, `runtime = [...]`, and `check_tcp = [{ addr, hint }]`.
+  Define custom toolchains under `[toolchains.NAME]` in `~/.config/cave/profiles.toml`. Supports `default = true | false`, path expansion (`${VAR}`, `${VAR:-default}`, `${bin:NAME}`), `requires = [...]`, `rw_cache = [...]`, `runtime = [...]`, `sockets = [...]`, and `check_tcp = [{ addr, hint }]`.
 
 To customize mount paths or define new agent profiles, create a configuration file at:
 `~/.config/cave/profiles.toml` (or `${XDG_CONFIG_HOME:-$HOME/.config}/cave/profiles.toml`)

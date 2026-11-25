@@ -5,6 +5,24 @@ What each cave release changes for its users, newest first. Versions follow
 [ADR 0001](docs/adr/0001-releases.md). An **Upgrade** line
 names any step a release needs.
 
+## Unreleased
+
+- Docker is on by default. A built-in `docker` toolchain mounts the socket the docker CLI
+  would use (`DOCKER_HOST`, else `/var/run/docker.sock`) read-only at its host path, so
+  `docker` and `docker compose` work in every session. `~/.docker` stays hidden. A
+  `tcp://` or `ssh://` `DOCKER_HOST` mounts nothing, and a missing socket warns once.
+  Without `docker` on `PATH` the toolchain is skipped silently, but `--with docker` exits 1.
+- **Widens what the sandbox exposes:** through the daemon an agent can reach every host
+  file (`docker run -v /:/host`) and remove other projects' containers, images and
+  volumes. To keep the socket hidden, pass `--without docker` for a session, or set
+  `default = false` under `[toolchains.docker]` in `~/.config/cave/profiles.toml` for good.
+- `--without NAME` turns off a toolchain that is on by default. Like `--with`, it is
+  repeatable and takes a comma-separated list; an unknown name, or one given to both, exits 1.
+- Toolchains take `default = true | false` (a user file replaces the built-in value) and
+  `sockets = [...]`.
+- `cave --doctor` marks toolchains that are on by default and shows each socket, the path
+  it resolved to and whether it accepts connections.
+
 ## v0.3.0 — 2026-11-19
 
 - `--profile NAME` adds agent profiles beside the command's own, so several agents can
