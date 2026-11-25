@@ -3,7 +3,8 @@ use cave::cli::{parse_args, print_help, print_version, run_doctor, CliCommand};
 use cave::policy::{
     agent_basename, build_mount_plan, check_tcp_port, load_effective_config, prepare_host_state,
     resolve_profile, resolve_ssh_socket, resolve_toolchain, select_profiles, select_toolchains,
-    validate_entry_status, EntryResolution, MissingBehavior, SshSocket, SystemLookup,
+    validate_entry_status, validate_socket_status, EntryResolution, MissingBehavior, SshSocket,
+    SystemLookup,
 };
 use std::env;
 use std::path::PathBuf;
@@ -202,6 +203,14 @@ fn main() -> ExitCode {
                         MissingBehavior::WarnAndSkip,
                         &mut warnings,
                     ) {
+                        eprintln!("{e}");
+                        return ExitCode::from(1);
+                    }
+                }
+                for entry in &report.sockets {
+                    if let Err(e) =
+                        validate_socket_status(name, &entry.raw, &entry.status, &mut warnings)
+                    {
                         eprintln!("{e}");
                         return ExitCode::from(1);
                     }
