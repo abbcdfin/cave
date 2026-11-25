@@ -5,6 +5,26 @@ What each cave release changes for its users, newest first. Versions follow
 [ADR 0001](docs/adr/0001-releases.md). An **Upgrade** line
 names any step a release needs.
 
+## Unreleased
+
+- Built-in `docker` toolchain is on by default (`requires = ["${bin:docker}"]`,
+  `sockets = ["${DOCKER_HOST:-unix:///var/run/docker.sock}"]`), forwarding a `unix://`
+  Docker socket read-only at its canonical host path while keeping `~/.docker` hidden.
+  Non-`unix://` endpoints (`tcp://`, `ssh://`) skip mounting silently; a missing `docker`
+  binary skips silently unless `--with docker` is given; a missing `unix://` socket emits
+  one warning.
+- **Widens what the sandbox exposes:** through the host Docker daemon, an agent can reach
+  every host file (e.g. `docker run -v /:/host`) and remove other projects' containers,
+  images, or volumes. Pass `--without docker` for a session or set `default = false`
+  under `[toolchains.docker]` in `~/.config/cave/profiles.toml` to keep it hidden.
+- `--without NAME` disables default toolchains per session (repeatable and
+  comma-separated like `--with`; unknown names or `--with`/`--without` conflicts exit 1).
+- `[toolchains.NAME]` now supports `default = true | false` (user config replaces the
+  built-in `default`) and `sockets = [...]`.
+- `cave --doctor` accepts `--without`, resolves the same toolchain selection as a session,
+  marks default toolchains, reports socket endpoints/paths and `UnixStream::connect`
+  checks, and updates the `/var/run` symlink check message.
+
 ## v0.3.0 — 2026-11-19
 
 - `--profile NAME` adds agent profiles beside the command's own, so several agents can

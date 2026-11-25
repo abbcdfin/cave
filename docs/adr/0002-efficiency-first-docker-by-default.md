@@ -1,6 +1,6 @@
 # ADR 0002 — Development efficiency first: Docker on by default
 
-- **Status:** Accepted, 2026-11-25. Built by increment 9 (**pending**).
+- **Status:** Accepted, 2026-11-25. Built by increment 9.
 - **Changes:** [product_specification.md › Scope](../product_specification.md#scope), which
   had hidden the Docker socket since 2026-09-17.
 
