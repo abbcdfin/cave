@@ -71,7 +71,15 @@ increments and stay as written; numbering continues with increment 9. Releases:
     - `cave --doctor --profile NAME` shows each entry and what it resolved to.
     - Unit and boundary tests cover the above, with mutation checks on the fatal `$HOME` case and on applying a profile once; tests and clippy (`-D warnings`) green; startup within the 100 ms budget.
     - `docs/architecture_design.md`, `docs/product_specification.md` and README match what was built, including the cost of a shared session.
-- [/] Increment 9: Docker on by default — `cave claude` reaches the host Docker daemon
+- [x] Increment 9: Docker on by default — `cave claude` reaches the host Docker daemon
+  - Outcome: Toolchains take `default` (the user file replaces the built-in value) and `sockets`. `policy::select_toolchains` puts the default toolchains first, in name order and minus `--without`, then the remaining `--with` names. An unknown name, or one given to both flags, exits 1. A default-only toolchain whose `requires` fail is skipped silently, while `InvalidRootOrHome` stays fatal for every selected toolchain. `policy::resolve_socket_entry` binds a `unix://` endpoint read-only at its canonical path after `runtime`, skips other schemes silently and warns once for a missing socket. The built-in `[toolchains.docker]` in `src/profiles.toml` is on by default. `cave --doctor` takes `--without`, marks default toolchains and reports each socket with a `UnixStream::connect` check. The boundary fixture pins `DOCKER_HOST=tcp://127.0.0.1:1`. Invocations outside the fixture (`--version`, `--doctor`, ssh, flutter, aider, non-UTF-8) were reviewed: none asserts anything the host's Docker state changes. Added `vdesign/utils/measure_startup.py`.
+  - Verified 2026-11-25:
+    - On the host with the branch build, `cave --doctor` showed `/run/docker.sock (RO, connect OK)`, `cave sh -c 'docker ps && docker run --rm hello-world'` succeeded, and `cave --without docker sh -c 'docker ps'` failed with `dial unix /var/run/docker.sock: connect: no such file or directory`.
+    - In `cave claude` (session `ebfa6e36`), `docker ps` listed the host's containers. `docker compose up` reached the compose plugin but found no compose file in that directory; the user accepted this without running a compose project.
+    - `test_docker_toolchain_boundary` and `test_doctor_docker_toolchain_diagnostics` cover the remaining "done when" cases against a test-created socket.
+    - Mutation check: keeping docker under `--without` failed with "docker socket visible with --without docker" (782071e).
+    - 46 unit + 25 boundary tests pass (71 in all), with 0 clippy warnings (`-D warnings`).
+    - Release startup averages 5.01 ms with docker on, 4.70 ms with `--without docker` and 0.51 ms for bare `true`, within the 100 ms budget.
   - Rationale: [ADR 0002](../docs/adr/0002-efficiency-first-docker-by-default.md); design: `docs/architecture_design.md` › Toolchains › On by default, Sockets, Built-in `docker`. Accepted 2026-11-25.
   - Plan, thin path first:
     1. `default = true` toolchains and `--without NAME`; the user file sets `default`; a default toolchain whose `requires` fail is skipped silently.
