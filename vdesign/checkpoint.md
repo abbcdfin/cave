@@ -2,20 +2,22 @@
 
 ## Current State
 
-- Phases 1–8 are DONE; outcomes and verification are in [the plan](plan.md#increments).
-  Released [v0.2.0](../CHANGELOG.md#v020--2026-11-10) and
+- Phases 1–8 and increment 9 (Docker on by default,
+  [ADR 0002](../docs/adr/0002-efficiency-first-docker-by-default.md)) are DONE; outcomes
+  and verification are in [the plan](plan.md#increments).
+- Released [v0.2.0](../CHANGELOG.md#v020--2026-11-10) and
   [v0.3.0](../CHANGELOG.md#v030--2026-11-19); `main` and `origin/main` are at `v0.3.0`.
-- Onboarded to vibe 0.12.0 (2026-11-25): `dev` created from `main`, the `pre-push` hook
-  installed, `vdesign/env.md` renamed `dev_env.md`, `constraints.md` reduced to project
-  limits, `CHANGELOG.md` backfilled, and release decisions recorded in
-  [ADR 0001](../docs/adr/0001-releases.md). `dev` is on `origin`.
-- No increment is BUILDING. 66 tests (43 unit, 23 boundary) and clippy (`-D warnings`)
-  pass at `v0.3.0`.
+  Increment 9 is on `dev` under `Unreleased` in `CHANGELOG.md`.
+- Onboarded to vibe 0.12.0 (2026-11-25): `pre-push` hook installed, release decisions in
+  [ADR 0001](../docs/adr/0001-releases.md).
+- No increment is BUILDING. 71 tests (46 unit, 25 boundary) and clippy (`-D warnings`)
+  pass on `dev`.
 
 ## Next Steps
 
+- Release v0.4.0 per ADR 0001 (needs the user's go-ahead). Before publishing, add vibe's
+  pre-publish upgrade check to the README's release steps and run it: build a package from
+  a local copy of the release commit, then upgrade the installed version by following only
+  `CHANGELOG.md`.
 - Publish `cave-git` to the AUR.
-- Choose increment 9 from the candidates in `plan.md`.
-- At the next release, add vibe's pre-publish upgrade check to the README's release
-  steps: a package built from a local copy of the release commit, upgraded from the
-  installed version by following only `CHANGELOG.md`.
+- Choose increment 10 from the candidates in `plan.md`.
