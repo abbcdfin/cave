@@ -32,10 +32,10 @@ fn main() -> ExitCode {
         }
         CliCommand::Doctor {
             with_toolchains,
-            without_toolchains: _,
+            without_toolchains,
             profiles,
         } => {
-            if run_doctor(&with_toolchains, &profiles) {
+            if run_doctor(&with_toolchains, &without_toolchains, &profiles) {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::from(1)

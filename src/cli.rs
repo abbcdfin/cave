@@ -319,7 +319,67 @@ fn print_doctor_entry(
     }
 }
 
-pub fn run_doctor(with_toolchains: &[String], profiles: &[String]) -> bool {
+fn print_doctor_socket(
+    raw: &str,
+    status: &crate::policy::SocketResolution,
+    ok: &mut bool,
+) {
+    use crate::policy::{expand_string, SocketResolution, SystemLookup};
+
+    let expanded = expand_string(raw, &SystemLookup);
+    let endpoint_label = match expanded.as_deref() {
+        Some(ep) if ep != raw => format!("'{raw}' ({ep})"),
+        _ => format!("'{raw}'"),
+    };
+
+    match status {
+        SocketResolution::UnixFound(p) => match std::os::unix::net::UnixStream::connect(p) {
+            Ok(_) => {
+                println!(
+                    "    [OK] socket: {endpoint_label} -> {} (RO, connect OK)",
+                    p.display()
+                );
+            }
+            Err(e) => {
+                println!(
+                    "    [WARN] socket: {endpoint_label} -> {} (RO, connect failed: {e})",
+                    p.display()
+                );
+            }
+        },
+        SocketResolution::UnixMissing(p) => {
+            println!(
+                "    [WARN] socket: {endpoint_label} -> {} (missing or not a socket, skipped)",
+                p.display()
+            );
+        }
+        SocketResolution::NonUnix(ep) => {
+            println!("    [OK] socket: '{raw}' -> {ep} (not mounted; non-unix endpoint)");
+        }
+        SocketResolution::Unresolved => {
+            if let Some(ep) = expanded {
+                println!(
+                    "    [WARN] socket: '{raw}' ({ep}) (does not resolve as socket URI, skipped)"
+                );
+            } else {
+                println!("    [WARN] socket: '{raw}' (does not resolve, skipped)");
+            }
+        }
+        SocketResolution::InvalidRootOrHome(p) => {
+            println!(
+                "    [FAIL] socket: {endpoint_label} -> {} (resolves to /, $HOME, or a folder containing $HOME)",
+                p.display()
+            );
+            *ok = false;
+        }
+    }
+}
+
+pub fn run_doctor(
+    with_toolchains: &[String],
+    without_toolchains: &[String],
+    profiles: &[String],
+) -> bool {
     println!("cave doctor: inspecting system prerequisites and sandbox environment...\n");
     let mut ok = true;
 
@@ -366,13 +426,17 @@ pub fn run_doctor(with_toolchains: &[String], profiles: &[String]) -> bool {
         None
     };
 
-    // 4. Check /var/run is a symlink to /run (Docker socket leak check)
+    // 4. Check /var/run is a symlink to /run (Docker socket leak check under --without docker)
     let var_run = Path::new("/var/run");
     if let Ok(meta) = fs::symlink_metadata(var_run) {
         if meta.file_type().is_symlink() {
-            println!("  [OK] /var/run is a symlink to /run (Docker socket not exposed via /var bind)");
+            println!(
+                "  [OK] /var/run is a symlink to /run (keeps Docker socket hidden under --without docker)"
+            );
         } else {
-            println!("  [WARN] /var/run is a real directory, not a symlink! Read-only /var bind may expose host Docker socket.");
+            println!(
+                "  [WARN] /var/run is a real directory, not a symlink! Read-only /var bind may expose host Docker socket even under --without docker."
+            );
         }
     } else {
         println!("  [OK] /var/run is absent or inaccessible");
@@ -599,7 +663,12 @@ pub fn run_doctor(with_toolchains: &[String], profiles: &[String]) -> bool {
             tc_names.sort();
             for name in tc_names {
                 let tc = &config.toolchains[name];
-                println!("    [{name}]");
+                if tc.default {
+                    println!("    [{name}] (on by default)");
+                } else {
+                    println!("    [{name}]");
+                }
+                println!("      default:   {}", tc.default);
                 if !tc.requires.is_empty() {
                     println!("      requires:  {:?}", tc.requires);
                 }
@@ -609,6 +678,9 @@ pub fn run_doctor(with_toolchains: &[String], profiles: &[String]) -> bool {
                 if !tc.runtime.is_empty() {
                     println!("      runtime:   {:?}", tc.runtime);
                 }
+                if !tc.sockets.is_empty() {
+                    println!("      sockets:   {:?}", tc.sockets);
+                }
                 if !tc.check_tcp.is_empty() {
                     let tcp_repr: Vec<_> = tc.check_tcp.iter().map(|t| format!("{} ({})", t.addr, t.hint)).collect();
                     println!("      check_tcp: {:?}", tcp_repr);
@@ -617,26 +689,67 @@ pub fn run_doctor(with_toolchains: &[String], profiles: &[String]) -> bool {
         }
     }
 
-    // 8. Toolchain diagnostics if requested via --with
-    if !with_toolchains.is_empty() {
-        println!();
-        println!("Requested toolchain diagnostics (--with):");
-        if let (Some(home), Some(config)) = (&home_path, &effective_config) {
-            for name in with_toolchains {
-                if let Some(tc) = config.toolchains.get(name) {
-                    println!("  Toolchain '{name}':");
-                    let report = crate::policy::resolve_toolchain(name, tc, home, &crate::policy::SystemLookup);
+    // 8. Toolchain diagnostics (same selection as a session: default + --with, minus --without)
+    if let (Some(home), Some(config)) = (&home_path, &effective_config) {
+        match crate::policy::select_toolchains(with_toolchains, without_toolchains, config) {
+            Err(err) => {
+                println!();
+                println!("Toolchain diagnostics:");
+                let msg = err.strip_prefix("Error: ").unwrap_or(&err);
+                println!("  [FAIL] {msg}");
+                ok = false;
+            }
+            Ok(selected) if !selected.is_empty() => {
+                println!();
+                println!("Toolchain diagnostics:");
+                for sel in &selected {
+                    let name = &sel.name;
+                    let tc = &config.toolchains[name];
+                    let origin = match (tc.default, sel.explicit) {
+                        (true, false) => "on by default",
+                        (true, true) => "on by default, --with",
+                        (false, true) => "--with",
+                        (false, false) => "selected",
+                    };
+                    println!("  Toolchain '{name}' ({origin}):");
+                    let report = crate::policy::resolve_toolchain(
+                        name,
+                        tc,
+                        home,
+                        &crate::policy::SystemLookup,
+                    );
 
+                    let req_missing = if sel.explicit {
+                        crate::policy::MissingBehavior::Fatal
+                    } else {
+                        crate::policy::MissingBehavior::WarnAndSkip
+                    };
                     for req in &report.requires {
                         print_doctor_entry(
                             "requires",
                             &req.raw,
                             &req.status,
                             "found",
-                            crate::policy::MissingBehavior::Fatal,
+                            req_missing,
                             &mut ok,
                         );
                     }
+
+                    if !sel.explicit
+                        && report.requires.iter().any(|req| {
+                            matches!(
+                                req.status,
+                                crate::policy::EntryResolution::Unresolved
+                                    | crate::policy::EntryResolution::Missing(_)
+                            )
+                        })
+                    {
+                        println!(
+                            "    [WARN] toolchain '{name}' skipped (default toolchain requirements not met)"
+                        );
+                        continue;
+                    }
+
                     for entry in &report.rw_cache {
                         print_doctor_entry(
                             "rw_cache",
@@ -657,6 +770,9 @@ pub fn run_doctor(with_toolchains: &[String], profiles: &[String]) -> bool {
                             &mut ok,
                         );
                     }
+                    for entry in &report.sockets {
+                        print_doctor_socket(&entry.raw, &entry.status, &mut ok);
+                    }
 
                     for tcp in &tc.check_tcp {
                         if crate::policy::check_tcp_port(&tcp.addr, 50) {
@@ -668,11 +784,9 @@ pub fn run_doctor(with_toolchains: &[String], profiles: &[String]) -> bool {
                             );
                         }
                     }
-                } else {
-                    println!("  [FAIL] unknown toolchain '{name}'");
-                    ok = false;
                 }
             }
+            Ok(_) => {}
         }
     }
 

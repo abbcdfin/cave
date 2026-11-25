@@ -425,6 +425,8 @@ fn test_killing_cave_kills_agent_process() {
         .arg(format!("exec sleep 120 # {}", unique_tag))
         .current_dir(&fixture.working_dir)
         .env("HOME", &fixture.fake_home)
+        .env_remove("XDG_CONFIG_HOME")
+        .env("DOCKER_HOST", "tcp://127.0.0.1:1")
         .spawn()
         .expect("Failed to spawn cave");
 
@@ -701,12 +703,16 @@ fn test_doctor_command_outputs_diagnostics() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("bubblewrap found"));
     assert!(stdout.contains("/var/run is a symlink"));
+    assert!(stdout.contains("--without docker"));
     assert!(stdout.contains("sandbox /etc/resolv.conf contains configured nameserver"));
     assert!(stdout.contains("Loaded configuration sources:"));
     assert!(stdout.contains("Effective merged configuration:"));
     assert!(stdout.contains("[claude]"));
     assert!(stdout.contains("[agy]"));
     assert!(stdout.contains("[aider]"));
+    assert!(stdout.contains("[docker] (on by default)"));
+    assert!(stdout.contains("default:   true"));
+    assert!(stdout.contains("sockets:   [\"${DOCKER_HOST:-unix:///var/run/docker.sock}\"]"));
 }
 
 #[test]
@@ -1771,6 +1777,238 @@ fn test_docker_toolchain_boundary() {
         String::from_utf8_lossy(&out_conflict.stderr).contains("docker"),
         "Unexpected stderr for --with/--without conflict: {}",
         String::from_utf8_lossy(&out_conflict.stderr)
+    );
+}
+
+#[test]
+fn test_doctor_docker_toolchain_diagnostics() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+
+    let fixture = HermeticFixture::new();
+    let cave_bin = env!("CARGO_BIN_EXE_cave");
+    let root = fixture._temp_dir.path();
+    let test_home = &fixture.fake_home;
+    let working_dir = &fixture.working_dir;
+
+    let host_bwrap = cave::bwrap::which_binary("bwrap").expect("bwrap on host");
+    let host_sh = cave::bwrap::which_binary("sh").expect("sh on host");
+    let host_grep = cave::bwrap::which_binary("grep").expect("grep on host");
+
+    let isolated_bin = working_dir.join("doctor_isolated_bin");
+    fs::create_dir_all(&isolated_bin).unwrap();
+    symlink(&host_bwrap, isolated_bin.join("bwrap")).unwrap();
+    symlink(&host_sh, isolated_bin.join("sh")).unwrap();
+    symlink(&host_grep, isolated_bin.join("grep")).unwrap();
+
+    let with_docker_bin = working_dir.join("doctor_with_docker_bin");
+    fs::create_dir_all(&with_docker_bin).unwrap();
+    symlink(&host_bwrap, with_docker_bin.join("bwrap")).unwrap();
+    symlink(&host_sh, with_docker_bin.join("sh")).unwrap();
+    symlink(&host_grep, with_docker_bin.join("grep")).unwrap();
+    let fake_docker = with_docker_bin.join("docker");
+    fs::write(&fake_docker, "#!/bin/sh\nexit 0\n").unwrap();
+    let mut perms = fs::metadata(&fake_docker).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&fake_docker, perms).unwrap();
+
+    // Test-created listening socket
+    let sock_dir = root.join("doctor_sock_dir");
+    fs::create_dir_all(&sock_dir).unwrap();
+    let sock_path = sock_dir.join("docker.sock");
+    let _listener = UnixListener::bind(&sock_path).unwrap();
+    let canonical_sock = fs::canonicalize(&sock_path).unwrap();
+    let sock_uri = format!("unix://{}", sock_path.display());
+
+    // 1. Default docker enabled with listening socket via DOCKER_HOST=unix://... -> exit 0, connect OK
+    let out_ok = Command::new(cave_bin)
+        .arg("--doctor")
+        .current_dir(working_dir)
+        .env("HOME", test_home)
+        .env("PATH", &with_docker_bin)
+        .env("DOCKER_HOST", &sock_uri)
+        .env_remove("XDG_CONFIG_HOME")
+        .output()
+        .expect("Failed to run cave --doctor with socket");
+    assert!(out_ok.status.success(), "doctor failed: {:?}", out_ok);
+    let stdout_ok = String::from_utf8_lossy(&out_ok.stdout);
+    assert!(
+        stdout_ok.contains("Toolchain 'docker' (on by default):")
+            && stdout_ok.contains(&sock_uri)
+            && stdout_ok.contains(&canonical_sock.display().to_string())
+            && stdout_ok.contains("connect OK"),
+        "Expected docker default + socket connect OK in doctor output:\n{stdout_ok}"
+    );
+
+    // 2. --without docker omits docker diagnostics -> exit 0
+    let out_without = Command::new(cave_bin)
+        .args(["--doctor", "--without", "docker"])
+        .current_dir(working_dir)
+        .env("HOME", test_home)
+        .env("PATH", &with_docker_bin)
+        .env("DOCKER_HOST", &sock_uri)
+        .env_remove("XDG_CONFIG_HOME")
+        .output()
+        .expect("Failed to run cave --doctor --without docker");
+    assert!(out_without.status.success(), "doctor --without docker failed: {:?}", out_without);
+    let stdout_without = String::from_utf8_lossy(&out_without.stdout);
+    assert!(
+        !stdout_without.contains("Toolchain 'docker'"),
+        "Expected --without docker to omit docker diagnostics:\n{stdout_without}"
+    );
+
+    // 3. Stale (non-listening) socket -> [WARN] connect failed, exit 0
+    let stale_sock = sock_dir.join("stale.sock");
+    {
+        let _stale_listener = UnixListener::bind(&stale_sock).unwrap();
+    }
+    let stale_uri = format!("unix://{}", stale_sock.display());
+    let out_stale = Command::new(cave_bin)
+        .arg("--doctor")
+        .current_dir(working_dir)
+        .env("HOME", test_home)
+        .env("PATH", &with_docker_bin)
+        .env("DOCKER_HOST", &stale_uri)
+        .env_remove("XDG_CONFIG_HOME")
+        .output()
+        .expect("Failed to run cave --doctor with stale socket");
+    assert!(out_stale.status.success(), "doctor with stale socket should exit 0: {:?}", out_stale);
+    let stdout_stale = String::from_utf8_lossy(&out_stale.stdout);
+    assert!(
+        stdout_stale.contains("[WARN] socket:") && stdout_stale.contains("connect failed"),
+        "Expected [WARN] connect failed for stale socket:\n{stdout_stale}"
+    );
+
+    // 4. Missing socket -> [WARN], exit 0
+    let missing_uri = format!("unix://{}", sock_dir.join("missing.sock").display());
+    let out_missing = Command::new(cave_bin)
+        .arg("--doctor")
+        .current_dir(working_dir)
+        .env("HOME", test_home)
+        .env("PATH", &with_docker_bin)
+        .env("DOCKER_HOST", &missing_uri)
+        .env_remove("XDG_CONFIG_HOME")
+        .output()
+        .expect("Failed to run cave --doctor with missing socket");
+    assert!(out_missing.status.success(), "doctor with missing socket should exit 0: {:?}", out_missing);
+    let stdout_missing = String::from_utf8_lossy(&out_missing.stdout);
+    assert!(
+        stdout_missing.contains("[WARN] socket:") && stdout_missing.contains("missing or not a socket"),
+        "Expected [WARN] for missing socket:\n{stdout_missing}"
+    );
+
+    // 5. Non-unix endpoint -> not mounted without warning, exit 0
+    let out_tcp = Command::new(cave_bin)
+        .arg("--doctor")
+        .current_dir(working_dir)
+        .env("HOME", test_home)
+        .env("PATH", &with_docker_bin)
+        .env("DOCKER_HOST", "tcp://127.0.0.1:2375")
+        .env_remove("XDG_CONFIG_HOME")
+        .output()
+        .expect("Failed to run cave --doctor with tcp DOCKER_HOST");
+    assert!(out_tcp.status.success(), "doctor with tcp endpoint should exit 0: {:?}", out_tcp);
+    let stdout_tcp = String::from_utf8_lossy(&out_tcp.stdout);
+    assert!(
+        stdout_tcp.contains("[OK] socket:")
+            && stdout_tcp.contains("tcp://127.0.0.1:2375")
+            && stdout_tcp.contains("not mounted"),
+        "Expected [OK] not mounted for tcp endpoint:\n{stdout_tcp}"
+    );
+
+    // 6. Unresolved socket entry -> [WARN], exit 0
+    let out_unresolved = Command::new(cave_bin)
+        .arg("--doctor")
+        .current_dir(working_dir)
+        .env("HOME", test_home)
+        .env("PATH", &with_docker_bin)
+        .env("DOCKER_HOST", "no_scheme_endpoint")
+        .env_remove("XDG_CONFIG_HOME")
+        .output()
+        .expect("Failed to run cave --doctor with unresolved DOCKER_HOST");
+    assert!(out_unresolved.status.success(), "doctor with unresolved socket should exit 0: {:?}", out_unresolved);
+    let stdout_unresolved = String::from_utf8_lossy(&out_unresolved.stdout);
+    assert!(
+        stdout_unresolved.contains("[WARN] socket:"),
+        "Expected [WARN] for unresolved socket:\n{stdout_unresolved}"
+    );
+
+    // 7. Missing docker on PATH (default-only) -> [WARN], exit 0
+    let out_no_docker_default = Command::new(cave_bin)
+        .arg("--doctor")
+        .current_dir(working_dir)
+        .env("HOME", test_home)
+        .env("PATH", &isolated_bin)
+        .env("DOCKER_HOST", &sock_uri)
+        .env_remove("XDG_CONFIG_HOME")
+        .output()
+        .expect("Failed to run cave --doctor without docker on PATH");
+    assert!(
+        out_no_docker_default.status.success(),
+        "doctor without docker on PATH (default-only) should exit 0: {:?}",
+        out_no_docker_default
+    );
+    let stdout_no_docker_default = String::from_utf8_lossy(&out_no_docker_default.stdout);
+    assert!(
+        stdout_no_docker_default.contains("[WARN] requires: '${bin:docker}'"),
+        "Expected [WARN] requires for default-only missing docker:\n{stdout_no_docker_default}"
+    );
+
+    // 8. Missing docker on PATH with --with docker -> [FAIL], exit 1
+    let out_no_docker_with = Command::new(cave_bin)
+        .args(["--doctor", "--with", "docker"])
+        .current_dir(working_dir)
+        .env("HOME", test_home)
+        .env("PATH", &isolated_bin)
+        .env("DOCKER_HOST", &sock_uri)
+        .env_remove("XDG_CONFIG_HOME")
+        .output()
+        .expect("Failed to run cave --doctor --with docker without docker on PATH");
+    assert_eq!(out_no_docker_with.status.code(), Some(1));
+    let stdout_no_docker_with = String::from_utf8_lossy(&out_no_docker_with.stdout);
+    assert!(
+        stdout_no_docker_with.contains("[FAIL] requires: '${bin:docker}'"),
+        "Expected [FAIL] requires for --with docker:\n{stdout_no_docker_with}"
+    );
+
+    // 9. Unknown --with, unknown --without, and --with/--without conflict -> [FAIL], exit 1
+    for args in [
+        vec!["--doctor", "--with", "nonexistent_tc"],
+        vec!["--doctor", "--without", "nonexistent_tc"],
+        vec!["--doctor", "--with", "docker", "--without", "docker"],
+    ] {
+        let out_err = Command::new(cave_bin)
+            .args(&args)
+            .current_dir(working_dir)
+            .env("HOME", test_home)
+            .env("PATH", &with_docker_bin)
+            .env_remove("XDG_CONFIG_HOME")
+            .output()
+            .expect("Failed to run invalid toolchain doctor check");
+        assert_eq!(out_err.status.code(), Some(1), "Expected exit 1 for {:?}", args);
+        let stdout_err = String::from_utf8_lossy(&out_err.stdout);
+        assert!(
+            stdout_err.contains("[FAIL]"),
+            "Expected [FAIL] for {:?}, got:\n{stdout_err}",
+            args
+        );
+    }
+
+    // 10. InvalidRootOrHome socket -> [FAIL], exit 1
+    let out_root_sock = Command::new(cave_bin)
+        .arg("--doctor")
+        .current_dir(working_dir)
+        .env("HOME", test_home)
+        .env("PATH", &with_docker_bin)
+        .env("DOCKER_HOST", "unix:///")
+        .env_remove("XDG_CONFIG_HOME")
+        .output()
+        .expect("Failed to run cave --doctor with unix:///");
+    assert_eq!(out_root_sock.status.code(), Some(1));
+    let stdout_root_sock = String::from_utf8_lossy(&out_root_sock.stdout);
+    assert!(
+        stdout_root_sock.contains("[FAIL] socket:"),
+        "Expected [FAIL] socket for unix:///:\n{stdout_root_sock}"
     );
 }
 
