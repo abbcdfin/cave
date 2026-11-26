@@ -63,9 +63,10 @@ install -Dm755 target/release/cave ~/.local/bin/cave
   1. Bump version in `Cargo.toml`, update `Cargo.lock` (`cargo check`), and add the release's entry to [`CHANGELOG.md`](CHANGELOG.md).
   2. Commit the three files together: this is the release commit.
   3. Create annotated tag: `git tag -a vX.Y.Z -m "vX.Y.Z — <summary>"`.
-  4. Fast-forward `main` and push it with `dev` and the tag: `git checkout main && git merge --ff-only dev && git push origin main dev vX.Y.Z`. The `pre-push` hook refuses `main` at an untagged commit.
-  5. Run `makepkg` in `packaging/arch/`.
-  6. Discard the `pkgver=` rewrite that `makepkg` leaves in `PKGBUILD`: `git checkout packaging/arch/PKGBUILD`.
+  4. Fast-forward `main` locally: `git checkout main && git merge --ff-only dev`.
+  5. Check the notes against a real upgrade before publishing. Build the package from this local copy of the channel: `d=$(mktemp -d) && sed "s|git+https://github.com/abbcdfin/cave.git|git+file://$PWD#branch=main|" packaging/arch/PKGBUILD > "$d/PKGBUILD" && (cd "$d" && makepkg)`. On the host, install it over the released version with `sudo pacman -U`, follow only the new `CHANGELOG.md` entry, and run a session. A step missing from the notes is a defect: fix it before publishing.
+  6. Publish by pushing `main` with `dev` and the tag: `git push origin main dev vX.Y.Z`. The `pre-push` hook refuses `main` at an untagged commit.
+  7. Confirm the published channel: `makepkg -o` in `packaging/arch/` fetches from GitHub and must name the version built in step 5. Then discard the `pkgver=` rewrite it leaves in `PKGBUILD`: `git checkout packaging/arch/PKGBUILD`.
 
 ## CLI Syntax
 
