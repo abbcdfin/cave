@@ -5,7 +5,7 @@ What each cave release changes for its users, newest first. Versions follow
 [ADR 0001](docs/adr/0001-releases.md). An **Upgrade** line
 names any step a release needs.
 
-## Unreleased
+## v0.4.0 — 2026-11-26
 
 - Docker is on by default. A built-in `docker` toolchain mounts the socket the docker CLI
   would use (`DOCKER_HOST`, else `/var/run/docker.sock`) read-only at its host path, so
@@ -14,14 +14,16 @@ names any step a release needs.
   Without `docker` on `PATH` the toolchain is skipped silently, but `--with docker` exits 1.
 - **Widens what the sandbox exposes:** through the daemon an agent can reach every host
   file (`docker run -v /:/host`) and remove other projects' containers, images and
-  volumes. To keep the socket hidden, pass `--without docker` for a session, or set
-  `default = false` under `[toolchains.docker]` in `~/.config/cave/profiles.toml` for good.
+  volumes.
 - `--without NAME` turns off a toolchain that is on by default. Like `--with`, it is
   repeatable and takes a comma-separated list; an unknown name, or one given to both, exits 1.
 - Toolchains take `default = true | false` (a user file replaces the built-in value) and
   `sockets = [...]`.
 - `cave --doctor` marks toolchains that are on by default and shows each socket, the path
   it resolved to and whether it accepts connections.
+- **Upgrade:** sessions now reach the host's Docker daemon with no action. To keep it
+  hidden, set `default = false` under `[toolchains.docker]` in
+  `~/.config/cave/profiles.toml`, or pass `--without docker` for a session.
 
 ## v0.3.0 — 2026-11-19
 
